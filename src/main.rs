@@ -4,7 +4,7 @@ use crate::parse::parse_lsof;
 #[cfg(target_os = "macos")]
 use crate::process::group_into_listeners;
 #[cfg(target_os = "linux")]
-use crate::scan::scan;
+use crate::scan::{Listener, scan};
 #[cfg(target_os = "macos")]
 use crate::sockets::run_lsof;
 use clap::{Parser, Subcommand};
@@ -127,36 +127,7 @@ fn print_list(json: bool) -> io::Result<()> {
         return Ok(());
     }
 
-    let mut rows: Vec<[String; 5]> = Vec::new();
-
-    for listener in &listeners {
-        let pid = match listener.owners.first() {
-            None => "-".to_string(),
-            Some(first) => {
-                let others = listener.owners.len() - 1;
-                if others == 0 {
-                    first.pid.to_string()
-                } else {
-                    format!("{} +{}", first.pid, others)
-                }
-            }
-        };
-
-        let process = match listener.owners.first() {
-            None => "-".to_string(),
-            Some(first) => first.name.clone(),
-        };
-
-        let project = listener.project.as_deref().unwrap_or("-").to_string();
-
-        rows.push([
-            listener.port.to_string(),
-            listener.address.to_string(),
-            pid,
-            process,
-            project,
-        ]);
-    }
+    let rows: Vec<[String; 5]> = listeners.iter().map(Listener::cells).collect();
 
     let header = ["PORT", "ADDRESS", "PID", "PROCESS", "PROJECT"].map(String::from);
 

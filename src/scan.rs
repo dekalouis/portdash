@@ -97,3 +97,33 @@ pub fn scan() -> io::Result<Vec<Listener>> {
     }
     Ok(listeners)
 }
+
+impl Listener {
+    /// The row shown in the list and the dashboard: port, address, PID, process and project.
+    pub fn cells(&self) -> [String; 5] {
+        let pid = match self.owners.first() {
+            None => "-".to_string(),
+            Some(first) => {
+                let others = self.owners.len() - 1;
+                if others == 0 {
+                    first.pid.to_string()
+                } else {
+                    format!("{} +{}", first.pid, others)
+                }
+            }
+        };
+        let process = match self.owners.first() {
+            None => "-".to_string(),
+            Some(first) => first.name.clone(),
+        };
+        let project = self.project.as_deref().unwrap_or("-").to_string();
+
+        [
+            self.port.to_string(),
+            self.address.to_string(),
+            pid,
+            process,
+            project,
+        ]
+    }
+}
