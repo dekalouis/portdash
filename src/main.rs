@@ -18,6 +18,7 @@ mod process;
 mod project;
 mod scan;
 mod sockets;
+mod tui;
 
 #[derive(Parser)]
 #[command(version, about = "Show which dev servers are listening on which ports")]
@@ -52,14 +53,14 @@ fn main() {
     let result = match cli.command {
         Some(Command::List { json }) => print_list(json),
         Some(Command::Kill { port, force, yes }) => kill_port(port, force, yes),
-        None => print_list(false),
+        None => tui::run(),
     };
 
     if let Err(err) = result {
         if err.kind() == io::ErrorKind::BrokenPipe {
             return;
         }
-        eprintln!("could not write output: {err}");
+        eprintln!("portdash: {err}");
         std::process::exit(1);
     }
 }
