@@ -7,9 +7,24 @@ use ratatui::{
     style::{Modifier, Style},
     widgets::{Block, Paragraph, Row, Table, TableState},
 };
-use std::io::{self, IsTerminal};
+use std::{
+    io::{self, IsTerminal},
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
 
 use crate::scan::{self, Listener};
+
+/// A message sent to the main loop from a helper thread.
+enum AppEvent {
+    /// A key was pressed.
+    Key(KeyEvent),
+    /// The window changed size. It carries no data, since it only wakes the loop to redraw.
+    Resize,
+    /// A background scan finished. An error keeps the old list on screen.
+    Scanned(io::Result<Vec<Listener>>),
+}
 
 /// Everything the dashboard shows. `draw` only reads it, so tests can fill it with fake data.
 struct App {
@@ -84,6 +99,31 @@ impl App {
         }
         self.table.select(Some(self.listeners.len() - 1));
     }
+
+    /// replaces the list after a scan and keeps the highlight on the same listener, found by its
+    /// address and port, even if the row moved.
+    fn set_listeners(&mut self, listeners: Vec<Listener>) {
+        let old_index = self.table.selected();
+        let selected = old_index
+            .and_then(|index| self.listeners.get(index))
+            .map(|listener| (listener.address, listener.port));
+
+        self.listeners = listeners;
+
+        let new_index = selected.and_then(|(address, port)| {
+            self.listeners
+                .iter()
+                .position(|listener| (listener.address, listener.port) == (address, port))
+        });
+
+        let fallback = self
+            .listeners
+            .len()
+            .checked_sub(1)
+            .map(|last| old_index.unwrap_or(0).min(last));
+
+        self.table.select(new_index.or(fallback));
+    }
 }
 
 /// Opens the dashboard and runs it until the user quits.
@@ -107,6 +147,10 @@ pub fn run() -> io::Result<()> {
 
     let mut terminal = ratatui::init();
 
+    let (tx, rx) = mpsc::channel();
+    spawn_input_thread(tx.clone());
+    spawn_scan_thread(tx);
+
     let result = loop {
         let drawn = terminal.draw(|frame| {
             draw(frame, &mut app);
@@ -115,10 +159,12 @@ pub fn run() -> io::Result<()> {
             break Err(err);
         }
 
-        match event::read() {
-            Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => app.on_key(key),
-            Ok(_) => {}
-            Err(err) => break Err(err),
+        match rx.recv() {
+            Ok(AppEvent::Scanned(Ok(listeners))) => app.set_listeners(listeners),
+            Ok(AppEvent::Scanned(Err(_))) => {}
+            Ok(AppEvent::Key(key)) => app.on_key(key),
+            Ok(AppEvent::Resize) => {}
+            Err(_) => break Ok(()),
         }
         if app.should_quit {
             break Ok(());
@@ -127,6 +173,36 @@ pub fn run() -> io::Result<()> {
 
     ratatui::restore();
     result
+}
+
+/// Waits for keyboard and resize events on its own thread and forwards them to the main loop.
+fn spawn_input_thread(tx: mpsc::Sender<AppEvent>) {
+    thread::spawn(move || {
+        loop {
+            let app_event = match event::read() {
+                Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => AppEvent::Key(key),
+                Ok(Event::Resize(_, _)) => AppEvent::Resize,
+                Ok(_) => continue,
+                Err(_) => break,
+            };
+            // The main loop is gone, so the app is exiting. Stop quietly.
+            if tx.send(app_event).is_err() {
+                break;
+            }
+        }
+    });
+}
+
+///Rescans every 2 seconds on its own thread and sends each result to the main loop.
+fn spawn_scan_thread(tx: mpsc::Sender<AppEvent>) {
+    thread::spawn(move || {
+        loop {
+            thread::sleep(Duration::from_secs(2));
+            if tx.send(AppEvent::Scanned(scan::scan())).is_err() {
+                break;
+            }
+        }
+    });
 }
 
 /// Draws one frame from `app`: a table of listeners, or a centered message when nothing
@@ -239,16 +315,21 @@ mod tests {
         render(&mut app, 10, 3);
     }
 
+    /// A fake listener with no owners and no project.
+    fn listener(address: &str, port: u16) -> Listener {
+        Listener {
+            address: address.parse().unwrap(),
+            port,
+            owners: Vec::new(),
+            project: None,
+        }
+    }
+
     /// An app with `count` fake listeners on ports 3000, 3001, and so on, with the first row selected.
     fn app_with(count: u16) -> App {
         let mut app = App {
             listeners: (0..count)
-                .map(|offset| Listener {
-                    address: "127.0.0.1".parse().unwrap(),
-                    port: 3000 + offset,
-                    owners: Vec::new(),
-                    project: None,
-                })
+                .map(|offset| listener("127.0.0.1", 3000 + offset))
                 .collect(),
             table: TableState::default(),
             should_quit: false,
@@ -357,5 +438,77 @@ mod tests {
         let mut app = app_with(3);
         press(&mut app, KeyCode::Char('c'));
         assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn selection_follows_a_listener_whose_row_moved() {
+        // Selected: 127.0.0.1:3001 on row 1.
+        let mut app = app_with(3);
+        press(&mut app, KeyCode::Char('j'));
+
+        // A new server sorts in above it, so 3001 moves to row 2.
+        app.set_listeners(vec![
+            listener("127.0.0.1", 2000),
+            listener("127.0.0.1", 3000),
+            listener("127.0.0.1", 3001),
+            listener("127.0.0.1", 3002),
+        ]);
+
+        assert_eq!(app.table.selected(), Some(2));
+    }
+
+    #[test]
+    fn selection_tells_apart_two_addresses_on_one_port() {
+        let mut app = App {
+            listeners: vec![listener("127.0.0.1", 5432), listener("::1", 5432)],
+            table: TableState::default(),
+            should_quit: false,
+        };
+        app.table.select(Some(0));
+
+        // The order flips: 127.0.0.1:5432 is now row 1. Matching on the port alone would pick row 0.
+        app.set_listeners(vec![listener("::1", 5432), listener("127.0.0.1", 5432)]);
+
+        assert_eq!(app.table.selected(), Some(1));
+    }
+
+    #[test]
+    fn selection_stays_on_the_row_number_when_its_listener_is_gone() {
+        // Selected: 3001 on row 1, which then stops.
+        let mut app = app_with(3);
+        press(&mut app, KeyCode::Char('j'));
+
+        app.set_listeners(vec![listener("127.0.0.1", 3000), listener("127.0.0.1", 3002)]);
+
+        assert_eq!(app.table.selected(), Some(1));
+    }
+
+    #[test]
+    fn selection_moves_up_when_the_list_shrinks_below_it() {
+        // Selected: the last row, 3004.
+        let mut app = app_with(5);
+        press(&mut app, KeyCode::Char('G'));
+
+        app.set_listeners(vec![listener("127.0.0.1", 3000), listener("127.0.0.1", 3001)]);
+
+        assert_eq!(app.table.selected(), Some(1));
+    }
+
+    #[test]
+    fn selection_is_none_when_the_list_becomes_empty() {
+        let mut app = app_with(3);
+
+        app.set_listeners(Vec::new());
+
+        assert_eq!(app.table.selected(), None);
+    }
+
+    #[test]
+    fn first_row_is_selected_when_an_empty_list_fills() {
+        let mut app = app_with(0);
+
+        app.set_listeners(vec![listener("127.0.0.1", 3000)]);
+
+        assert_eq!(app.table.selected(), Some(0));
     }
 }
