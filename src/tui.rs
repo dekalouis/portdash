@@ -28,7 +28,7 @@ enum AppEvent {
 
 /// Everything the dashboard shows. `draw` only reads it, so tests can fill it with fake data.
 struct App {
-    /// Scanned once at startup.
+    /// The last good scan, replaced every 2 seconds.
     listeners: Vec<Listener>,
     /// The selected row and scroll offset. `None` selected only when the list is empty.
     table: TableState,
@@ -263,8 +263,8 @@ fn draw(frame: &mut Frame, app: &mut App) {
         frame.render_stateful_widget(table, body, &mut app.table);
     }
     let footer_text = match &app.scan_error {
-        Some(error) => format!("scan failed: {error} q quit"),
-        None => "↑↓ jk move  g G first/last r R refresh q quit".to_string(),
+        Some(error) => format!("scan failed: {error}  q quit"),
+        None => "↑↓ jk move  g G first/last  r refresh  q quit".to_string(),
     };
     frame.render_widget(Paragraph::new(footer_text), footer);
 }
