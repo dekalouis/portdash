@@ -9,7 +9,7 @@ use ratatui::{
 };
 use std::{
     io::{self, IsTerminal},
-    sync::mpsc,
+    sync::mpsc::{self, RecvTimeoutError},
     thread,
     time::Duration,
 };
@@ -34,6 +34,10 @@ struct App {
     table: TableState,
     /// Set by `on_key`. The main loop checks it after every key and exits.
     should_quit: bool,
+    /// Why the last background scan failed, or None if it worked. Shown in footer.
+    scan_error: Option<String>,
+    ///Set by on_key. The main loop passes it on to the scan thread and clears it.
+    refresh_requested: bool,
 }
 
 impl App {
@@ -49,6 +53,7 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => self.select_prev(),
             KeyCode::Home | KeyCode::Char('g') => self.select_home(),
             KeyCode::End | KeyCode::Char('G') => self.select_end(),
+            KeyCode::Char('R') | KeyCode::Char('r') => self.refresh_requested = true,
             _ => {}
         }
     }
@@ -142,6 +147,8 @@ pub fn run() -> io::Result<()> {
         listeners: scan::scan()?,
         table: TableState::default(),
         should_quit: false,
+        scan_error: None,
+        refresh_requested: false,
     };
     app.select_home();
 
@@ -149,7 +156,8 @@ pub fn run() -> io::Result<()> {
 
     let (tx, rx) = mpsc::channel();
     spawn_input_thread(tx.clone());
-    spawn_scan_thread(tx);
+    let (refresh_tx, refresh_rx) = mpsc::channel();
+    spawn_scan_thread(tx, refresh_rx);
 
     let result = loop {
         let drawn = terminal.draw(|frame| {
@@ -160,14 +168,23 @@ pub fn run() -> io::Result<()> {
         }
 
         match rx.recv() {
-            Ok(AppEvent::Scanned(Ok(listeners))) => app.set_listeners(listeners),
-            Ok(AppEvent::Scanned(Err(_))) => {}
+            Ok(AppEvent::Scanned(Ok(listeners))) => {
+                app.set_listeners(listeners);
+                app.scan_error = None;
+            }
+            Ok(AppEvent::Scanned(Err(err))) => {
+                app.scan_error = Some(err.to_string());
+            }
             Ok(AppEvent::Key(key)) => app.on_key(key),
             Ok(AppEvent::Resize) => {}
             Err(_) => break Ok(()),
         }
         if app.should_quit {
             break Ok(());
+        }
+        if app.refresh_requested {
+            app.refresh_requested = false;
+            let _ = refresh_tx.send(());
         }
     };
 
@@ -193,11 +210,13 @@ fn spawn_input_thread(tx: mpsc::Sender<AppEvent>) {
     });
 }
 
-///Rescans every 2 seconds on its own thread and sends each result to the main loop.
-fn spawn_scan_thread(tx: mpsc::Sender<AppEvent>) {
+/// Rescans on its own thread and sends each result to the main loop. Scans every 2 seconds or right
+/// away when a message arrives on refresh_rx.
+fn spawn_scan_thread(tx: mpsc::Sender<AppEvent>, refresh_rx: mpsc::Receiver<()>) {
     thread::spawn(move || {
-        loop {
-            thread::sleep(Duration::from_secs(2));
+        while let Ok(()) | Err(RecvTimeoutError::Timeout) =
+            refresh_rx.recv_timeout(Duration::from_secs(2))
+        {
             if tx.send(AppEvent::Scanned(scan::scan())).is_err() {
                 break;
             }
@@ -243,8 +262,11 @@ fn draw(frame: &mut Frame, app: &mut App) {
     } else {
         frame.render_stateful_widget(table, body, &mut app.table);
     }
-
-    frame.render_widget(Paragraph::new("↑↓ jk move  g G first/last  q quit"), footer);
+    let footer_text = match &app.scan_error {
+        Some(error) => format!("scan failed: {error} q quit"),
+        None => "↑↓ jk move  g G first/last r R refresh q quit".to_string(),
+    };
+    frame.render_widget(Paragraph::new(footer_text), footer);
 }
 
 /// Whether a key quits the dashboard: `q`, `Esc` or `Ctrl+C`. Raw mode turns off the
@@ -277,6 +299,8 @@ mod tests {
             }],
             table: TableState::default(),
             should_quit: false,
+            scan_error: None,
+            refresh_requested: false,
         };
 
         let screen = render(&mut app, 80, 10);
@@ -291,6 +315,8 @@ mod tests {
             listeners: Vec::new(),
             table: TableState::default(),
             should_quit: false,
+            scan_error: None,
+            refresh_requested: false,
         };
 
         let screen = render(&mut app, 80, 10);
@@ -309,6 +335,8 @@ mod tests {
             }],
             table: TableState::default(),
             should_quit: false,
+            scan_error: None,
+            refresh_requested: false,
         };
 
         // Passes as long as drawing does not panic on a screen too small for the layout.
@@ -333,6 +361,8 @@ mod tests {
                 .collect(),
             table: TableState::default(),
             should_quit: false,
+            scan_error: None,
+            refresh_requested: false,
         };
         app.select_home();
         app
@@ -463,6 +493,8 @@ mod tests {
             listeners: vec![listener("127.0.0.1", 5432), listener("::1", 5432)],
             table: TableState::default(),
             should_quit: false,
+            scan_error: None,
+            refresh_requested: false,
         };
         app.table.select(Some(0));
 
@@ -478,7 +510,10 @@ mod tests {
         let mut app = app_with(3);
         press(&mut app, KeyCode::Char('j'));
 
-        app.set_listeners(vec![listener("127.0.0.1", 3000), listener("127.0.0.1", 3002)]);
+        app.set_listeners(vec![
+            listener("127.0.0.1", 3000),
+            listener("127.0.0.1", 3002),
+        ]);
 
         assert_eq!(app.table.selected(), Some(1));
     }
@@ -489,7 +524,10 @@ mod tests {
         let mut app = app_with(5);
         press(&mut app, KeyCode::Char('G'));
 
-        app.set_listeners(vec![listener("127.0.0.1", 3000), listener("127.0.0.1", 3001)]);
+        app.set_listeners(vec![
+            listener("127.0.0.1", 3000),
+            listener("127.0.0.1", 3001),
+        ]);
 
         assert_eq!(app.table.selected(), Some(1));
     }
