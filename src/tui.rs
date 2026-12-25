@@ -3,9 +3,9 @@
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame,
-    layout::{Constraint, Layout},
+    layout::{Constraint, Flex, Layout, Rect},
     style::{Modifier, Style},
-    widgets::{Block, Paragraph, Row, Table, TableState},
+    widgets::{Block, Clear, Paragraph, Row, Table, TableState},
 };
 use std::{
     io::{self, IsTerminal},
@@ -26,6 +26,13 @@ enum AppEvent {
     Scanned(io::Result<Vec<Listener>>),
 }
 
+enum Mode {
+    /// The normal view
+    Browse,
+    /// A popup asks whether to stop this listener.
+    ConfirmKill(Listener),
+}
+
 /// Everything the dashboard shows. `draw` only reads it, so tests can fill it with fake data.
 struct App {
     /// The last good scan, replaced every 2 seconds.
@@ -38,22 +45,33 @@ struct App {
     scan_error: Option<String>,
     ///Set by on_key. The main loop passes it on to the scan thread and clears it.
     refresh_requested: bool,
+    mode: Mode,
 }
 
 impl App {
     /// Changes state in response to a key: quit, or move the selection. Draws nothing, so
     /// tests can call it directly.
     fn on_key(&mut self, key: KeyEvent) {
+        if let Mode::ConfirmKill(_) = self.mode {
+            match key.code {
+                KeyCode::Char('n') | KeyCode::Esc => self.mode = Mode::Browse,
+                _ => {}
+            }
+            return;
+        }
+
         if wants_quit(key) {
             self.should_quit = true;
             return;
         }
+
         match key.code {
             KeyCode::Down | KeyCode::Char('j') => self.select_next(),
             KeyCode::Up | KeyCode::Char('k') => self.select_prev(),
             KeyCode::Home | KeyCode::Char('g') => self.select_home(),
             KeyCode::End | KeyCode::Char('G') => self.select_end(),
             KeyCode::Char('R') | KeyCode::Char('r') => self.refresh_requested = true,
+            KeyCode::Char('x') => self.ask_to_kill(),
             _ => {}
         }
     }
@@ -105,6 +123,19 @@ impl App {
         self.table.select(Some(self.listeners.len() - 1));
     }
 
+    /// Opens up the popup for the selected listener. Does nothing if its owner is unknown.
+    fn ask_to_kill(&mut self) {
+        let selected = self
+            .table
+            .selected()
+            .and_then(|index| self.listeners.get(index));
+        if let Some(listener) = selected
+            && !listener.owners.is_empty()
+        {
+            self.mode = Mode::ConfirmKill(listener.clone());
+        }
+    }
+
     /// replaces the list after a scan and keeps the highlight on the same listener, found by its
     /// address and port, even if the row moved.
     fn set_listeners(&mut self, listeners: Vec<Listener>) {
@@ -149,6 +180,7 @@ pub fn run() -> io::Result<()> {
         should_quit: false,
         scan_error: None,
         refresh_requested: false,
+        mode: Mode::Browse,
     };
     app.select_home();
 
@@ -264,9 +296,33 @@ fn draw(frame: &mut Frame, app: &mut App) {
     }
     let footer_text = match &app.scan_error {
         Some(error) => format!("scan failed: {error}  q quit"),
-        None => "↑↓ jk move  g G first/last  r refresh  q quit".to_string(),
+        None => "↑↓ jk move  g G first/last  r refresh  x stop  q quit".to_string(),
     };
     frame.render_widget(Paragraph::new(footer_text), footer);
+
+    if let Mode::ConfirmKill(listener) = &app.mode {
+        let [port, address, pid, process, project] = listener.cells();
+        let text = format!(
+            "port     {port} ({address})\nprocess  {process} (PID {pid})\nproject  {project}\n\ny: stop    n: cancel"
+        );
+        let area = centered(frame.area(), 50, 7);
+        frame.render_widget(Clear, area);
+        frame.render_widget(
+            Paragraph::new(text).block(Block::bordered().title("Stop this?")),
+            area,
+        );
+    }
+}
+
+/// A `width` by `height` box in the middle of `area`, smaller if `area` is too small.
+fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    let [row] = Layout::vertical([Constraint::Length(height)])
+        .flex(Flex::Center)
+        .areas(area);
+    let [cell] = Layout::horizontal([Constraint::Length(width)])
+        .flex(Flex::Center)
+        .areas(row);
+    cell
 }
 
 /// Whether a key quits the dashboard: `q`, `Esc` or `Ctrl+C`. Raw mode turns off the
@@ -301,6 +357,7 @@ mod tests {
             should_quit: false,
             scan_error: None,
             refresh_requested: false,
+            mode: Mode::Browse,
         };
 
         let screen = render(&mut app, 80, 10);
@@ -317,6 +374,7 @@ mod tests {
             should_quit: false,
             scan_error: None,
             refresh_requested: false,
+            mode: Mode::Browse,
         };
 
         let screen = render(&mut app, 80, 10);
@@ -337,6 +395,7 @@ mod tests {
             should_quit: false,
             scan_error: None,
             refresh_requested: false,
+            mode: Mode::Browse,
         };
 
         // Passes as long as drawing does not panic on a screen too small for the layout.
@@ -363,6 +422,7 @@ mod tests {
             should_quit: false,
             scan_error: None,
             refresh_requested: false,
+            mode: Mode::Browse,
         };
         app.select_home();
         app
@@ -495,6 +555,7 @@ mod tests {
             should_quit: false,
             scan_error: None,
             refresh_requested: false,
+            mode: Mode::Browse,
         };
         app.table.select(Some(0));
 

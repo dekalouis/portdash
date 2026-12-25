@@ -11,7 +11,7 @@ use crate::{
 };
 
 /// One process holding a listening socket.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Owner {
     pub pid: u32,
     /// Process name from `/proc/<pid>/stat`, cut at 15 characters by the kernel.
@@ -29,7 +29,7 @@ pub struct Owner {
 }
 
 /// One listening socket with everything portdash knows about it.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Listener {
     pub address: IpAddr,
     pub port: u16,
