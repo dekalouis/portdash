@@ -56,6 +56,9 @@ struct App {
     /// Progress or result of the last stop. Shown in the footer in place of the key help. Hidden
     /// after the given time.
     status: Option<(String, Instant)>,
+    /// The port being stopped right now. Only one stop runs at a time, since a second SIGTERM can
+    /// make a server skip its clean shutdown.
+    stopping: Option<u16>,
 }
 
 impl App {
@@ -69,6 +72,7 @@ impl App {
                         format!("stopping port {}...", listener.port),
                         Instant::now() + Duration::from_secs(10),
                     ));
+                    self.stopping = Some(listener.port);
                     self.stop_requested = Some(listener.clone());
                     self.mode = Mode::Browse;
                 }
@@ -141,8 +145,16 @@ impl App {
         self.table.select(Some(self.listeners.len() - 1));
     }
 
-    /// Opens up the popup for the selected listener or shows a message if its owner is unknown.
+    /// Opens up the popup for the selected listener or shows a message if its owner is unknown
+    /// or another stop is still running.
     fn ask_to_kill(&mut self) {
+        if let Some(port) = self.stopping {
+            self.status = Some((
+                format!("already stopping port {port}, please wait"),
+                Instant::now() + Duration::from_secs(10),
+            ));
+            return;
+        }
         let selected = self
             .table
             .selected()
@@ -157,6 +169,17 @@ impl App {
                 self.mode = Mode::ConfirmKill(listener.clone());
             }
         }
+    }
+
+    /// Shows the result of a stop, asks for a rescan and allows the next stop.
+    fn stop_finished(&mut self, port: u16, result: Result<(), String>) {
+        self.stopping = None;
+        self.refresh_requested = true;
+        let message = match result {
+            Ok(()) => format!("port {port} is free"),
+            Err(message) => format!("could not stop everything on port {port}: {message}"),
+        };
+        self.status = Some((message, Instant::now() + Duration::from_secs(4)));
     }
 
     /// replaces the list after a scan and keeps the highlight on the same listener, found by its
@@ -206,6 +229,7 @@ pub fn run() -> io::Result<()> {
         mode: Mode::Browse,
         stop_requested: None,
         status: None,
+        stopping: None,
     };
     app.select_home();
 
@@ -234,14 +258,7 @@ pub fn run() -> io::Result<()> {
             }
             Ok(AppEvent::Key(key)) => app.on_key(key),
             Ok(AppEvent::Resize) => {}
-            Ok(AppEvent::Stopped(port, result)) => {
-                app.refresh_requested = true;
-                let message = match result {
-                    Ok(()) => format!("port {port} is free"),
-                    Err(message) => format!("could not stop everything on port {port}: {message}"),
-                };
-                app.status = Some((message, Instant::now() + Duration::from_secs(4)));
-            }
+            Ok(AppEvent::Stopped(port, result)) => app.stop_finished(port, result),
             Err(_) => break Ok(()),
         }
         if app.should_quit {
@@ -406,6 +423,7 @@ mod tests {
             mode: Mode::Browse,
             stop_requested: None,
             status: None,
+            stopping: None,
         };
 
         let screen = render(&mut app, 80, 10);
@@ -425,6 +443,7 @@ mod tests {
             mode: Mode::Browse,
             stop_requested: None,
             status: None,
+            stopping: None,
         };
 
         let screen = render(&mut app, 80, 10);
@@ -448,6 +467,7 @@ mod tests {
             mode: Mode::Browse,
             stop_requested: None,
             status: None,
+            stopping: None,
         };
 
         // Passes as long as drawing does not panic on a screen too small for the layout.
@@ -477,6 +497,7 @@ mod tests {
             mode: Mode::Browse,
             stop_requested: None,
             status: None,
+            stopping: None,
         };
         app.select_home();
         app
@@ -636,6 +657,7 @@ mod tests {
             mode: Mode::Browse,
             stop_requested: None,
             status: None,
+            stopping: None,
         };
         app.table.select(Some(0));
 
@@ -736,6 +758,32 @@ mod tests {
         assert_eq!(popup_port(&app), None);
         let requested = app.stop_requested.as_ref().map(|listener| listener.port);
         assert_eq!(requested, Some(3001));
+    }
+
+    #[test]
+    fn x_waits_until_the_running_stop_finishes() {
+        let mut app = app_with_owners(3);
+        press(&mut app, KeyCode::Char('x'));
+        press(&mut app, KeyCode::Char('y'));
+
+        press(&mut app, KeyCode::Char('x'));
+        assert_eq!(popup_port(&app), None);
+        assert!(render(&mut app, 80, 10).contains("already stopping port 3000"));
+
+        app.stop_finished(3000, Ok(()));
+        press(&mut app, KeyCode::Char('x'));
+        assert_eq!(popup_port(&app), Some(3000));
+    }
+
+    #[test]
+    fn failed_stop_shows_the_reason_and_rescans() {
+        let mut app = app_with_owners(1);
+
+        app.stop_finished(3000, Err("no permission".to_string()));
+
+        assert!(app.refresh_requested);
+        let screen = render(&mut app, 80, 10);
+        assert!(screen.contains("could not stop everything on port 3000: no permission"));
     }
 
     #[test]
