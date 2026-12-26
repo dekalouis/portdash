@@ -11,7 +11,7 @@ use std::{
     io::{self, IsTerminal},
     sync::mpsc::{self, RecvTimeoutError},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -53,6 +53,9 @@ struct App {
     mode: Mode,
     ///Set when the user confirms. The main loop takes it and stops the listener on a thread.
     stop_requested: Option<Listener>,
+    /// Progress or result of the last stop. Shown in the footer in place of the key help. Hidden
+    /// after the given time.
+    status: Option<(String, Instant)>,
 }
 
 impl App {
@@ -62,6 +65,10 @@ impl App {
         if let Mode::ConfirmKill(listener) = &self.mode {
             match key.code {
                 KeyCode::Char('y') => {
+                    self.status = Some((
+                        format!("stopping port {}...", listener.port),
+                        Instant::now() + Duration::from_secs(10),
+                    ));
                     self.stop_requested = Some(listener.clone());
                     self.mode = Mode::Browse;
                 }
@@ -193,6 +200,7 @@ pub fn run() -> io::Result<()> {
         refresh_requested: false,
         mode: Mode::Browse,
         stop_requested: None,
+        status: None,
     };
     app.select_home();
 
@@ -221,7 +229,14 @@ pub fn run() -> io::Result<()> {
             }
             Ok(AppEvent::Key(key)) => app.on_key(key),
             Ok(AppEvent::Resize) => {}
-            Ok(AppEvent::Stopped(_port, _result)) => app.refresh_requested = true,
+            Ok(AppEvent::Stopped(port, result)) => {
+                app.refresh_requested = true;
+                let message = match result {
+                    Ok(()) => format!("port {port} is free"),
+                    Err(message) => format!("could not stop everything on port {port}: {message}"),
+                };
+                app.status = Some((message, Instant::now() + Duration::from_secs(4)));
+            }
             Err(_) => break Ok(()),
         }
         if app.should_quit {
@@ -319,9 +334,10 @@ fn draw(frame: &mut Frame, app: &mut App) {
     } else {
         frame.render_stateful_widget(table, body, &mut app.table);
     }
-    let footer_text = match &app.scan_error {
-        Some(error) => format!("scan failed: {error}  q quit"),
-        None => "↑↓ jk move  g G first/last  r refresh  x stop  q quit".to_string(),
+    let footer_text = match (&app.status, &app.scan_error) {
+        (Some((message, until)), _) if Instant::now() < *until => message.clone(),
+        (_, Some(error)) => format!("scan failed: {error}  q quit"),
+        (_, None) => "↑↓ jk move  g G first/last  r refresh  x stop  q quit".to_string(),
     };
     frame.render_widget(Paragraph::new(footer_text), footer);
 
@@ -384,6 +400,7 @@ mod tests {
             refresh_requested: false,
             mode: Mode::Browse,
             stop_requested: None,
+            status: None,
         };
 
         let screen = render(&mut app, 80, 10);
@@ -402,6 +419,7 @@ mod tests {
             refresh_requested: false,
             mode: Mode::Browse,
             stop_requested: None,
+            status: None,
         };
 
         let screen = render(&mut app, 80, 10);
@@ -424,6 +442,7 @@ mod tests {
             refresh_requested: false,
             mode: Mode::Browse,
             stop_requested: None,
+            status: None,
         };
 
         // Passes as long as drawing does not panic on a screen too small for the layout.
@@ -452,6 +471,7 @@ mod tests {
             refresh_requested: false,
             mode: Mode::Browse,
             stop_requested: None,
+            status: None,
         };
         app.select_home();
         app
@@ -586,6 +606,7 @@ mod tests {
             refresh_requested: false,
             mode: Mode::Browse,
             stop_requested: None,
+            status: None,
         };
         app.table.select(Some(0));
 
