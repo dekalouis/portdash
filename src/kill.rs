@@ -16,6 +16,38 @@ use crate::{
     scan::{Owner, scan},
 };
 
+/// Stops `owners` and waits until they are gone. Prints nothing, so the dashboard can use it.
+///
+/// Sends SIGTERM to the main owners first and waits up to 5 seconds, unless `force` is set.
+/// Then sends SIGKILL to every owner still running. Returns the reason if any survives.
+pub fn stop(owners: &[&Owner], force: bool) -> Result<(), String> {
+    if !force {
+        // main owners: those whose parent is not also an owner
+        let roots = owners
+            .iter()
+            .filter(|owner| !owners.iter().any(|other| other.pid == owner.parent_pid));
+        for owner in roots {
+            // A failure here happens again with SIGKILL below, and is reported there.
+            let _ = send(owner, Signal::SIGTERM);
+        }
+        if wait_until_gone(owners, Duration::from_secs(5)) {
+            return Ok(());
+        }
+    }
+
+    let mut problem = "still running after SIGKILL".to_string();
+    for owner in owners.iter().filter(|owner| is_same_process(owner)) {
+        if let Err(message) = send(owner, Signal::SIGKILL) {
+            problem = message;
+        }
+    }
+    if wait_until_gone(owners, Duration::from_secs(1)) {
+        Ok(())
+    } else {
+        Err(problem)
+    }
+}
+
 /// Stops the processes listening on `port`, asking first unless `yes` is set.
 ///
 /// Sends SIGTERM to the main owners and waits, then SIGKILL to any owner still alive.
@@ -50,39 +82,16 @@ pub fn kill_port(port: u16, force: bool, yes: bool) -> io::Result<()> {
         println!("cancelled");
         return Ok(());
     }
-
-    //main owners: those whose parent is not also an owner
-    let roots: Vec<&Owner> = owners
-        .iter()
-        .copied()
-        .filter(|owner| !owners.iter().any(|other| other.pid == owner.parent_pid))
-        .collect();
-
-    if force {
-        for owner in &owners {
-            if send(owner, Signal::SIGKILL) {
-                println!("sent SIGKILL to PID {}", owner.pid);
-            }
+    println!("stopping...");
+    match stop(&owners, force) {
+        Ok(()) => {
+            println!("port {port} is free");
+            Ok(())
         }
-    } else {
-        for owner in &roots {
-            if send(owner, Signal::SIGTERM) {
-                println!("sent SIGTERM to PID {}", owner.pid);
-            }
+        Err(message) => {
+            eprintln!("could not stop everything on port {port}: {message}");
+            std::process::exit(1);
         }
-        if !wait_until_gone(&owners, Duration::from_secs(5)) {
-            println!("still running after 5 seconds, sending SIGKILL");
-            for owner in &owners {
-                send(owner, Signal::SIGKILL);
-            }
-        }
-    }
-    if wait_until_gone(&owners, Duration::from_secs(1)) {
-        println!("port {port} is free");
-        Ok(())
-    } else {
-        eprintln!("could not stop everything on port {port}");
-        std::process::exit(1);
     }
 }
 
@@ -112,30 +121,25 @@ fn is_same_process(owner: &Owner) -> bool {
     }
 }
 
-/// Sends signal to one owner after the safety checks. Returns false if it was not sent.
-fn send(owner: &Owner, signal: Signal) -> bool {
+/// Sends `signal` to one owner after the safety checks. Returns the reason if it was not sent.
+fn send(owner: &Owner, signal: Signal) -> Result<(), String> {
     let Some(pid) = checked_pid(owner.pid) else {
-        eprintln!("refusing to signal PID {}", owner.pid);
-        return false;
+        return Err(format!("refusing to signal PID {}", owner.pid));
     };
     if !is_same_process(owner) {
-        eprintln!("PID {} is no longer the same process, skipped", owner.pid);
-        return false;
+        return Err(format!(
+            "PID {} is no longer the same process, skipped",
+            owner.pid
+        ));
     }
     match kill(pid, signal) {
-        Ok(()) => true,
-        Err(Errno::EPERM) => {
-            eprintln!(
-                "PID {} ({}) belongs to another user (try sudo)",
-                owner.pid, owner.name
-            );
-            false
-        }
-        Err(Errno::ESRCH) => true,
-        Err(err) => {
-            eprintln!("could not signal PID {}: {err}", owner.pid);
-            false
-        }
+        Ok(()) => Ok(()),
+        Err(Errno::EPERM) => Err(format!(
+            "PID {} ({}) belongs to another user (try sudo)",
+            owner.pid, owner.name
+        )),
+        Err(Errno::ESRCH) => Ok(()),
+        Err(err) => Err(format!("could not signal PID {}: {err}", owner.pid)),
     }
 }
 
