@@ -14,7 +14,10 @@ use std::{
     time::Duration,
 };
 
-use crate::scan::{self, Listener};
+use crate::{
+    kill::stop,
+    scan::{self, Listener, Owner},
+};
 
 /// A message sent to the main loop from a helper thread.
 enum AppEvent {
@@ -24,6 +27,8 @@ enum AppEvent {
     Resize,
     /// A background scan finished. An error keeps the old list on screen.
     Scanned(io::Result<Vec<Listener>>),
+    /// A stop finished, on this port. The error says why it failed
+    Stopped(u16, Result<(), String>),
 }
 
 enum Mode {
@@ -46,14 +51,20 @@ struct App {
     ///Set by on_key. The main loop passes it on to the scan thread and clears it.
     refresh_requested: bool,
     mode: Mode,
+    ///Set when the user confirms. The main loop takes it and stops the listener on a thread.
+    stop_requested: Option<Listener>,
 }
 
 impl App {
     /// Changes state in response to a key: quit, or move the selection. Draws nothing, so
     /// tests can call it directly.
     fn on_key(&mut self, key: KeyEvent) {
-        if let Mode::ConfirmKill(_) = self.mode {
+        if let Mode::ConfirmKill(listener) = &self.mode {
             match key.code {
+                KeyCode::Char('y') => {
+                    self.stop_requested = Some(listener.clone());
+                    self.mode = Mode::Browse;
+                }
                 KeyCode::Char('n') | KeyCode::Esc => self.mode = Mode::Browse,
                 _ => {}
             }
@@ -181,6 +192,7 @@ pub fn run() -> io::Result<()> {
         scan_error: None,
         refresh_requested: false,
         mode: Mode::Browse,
+        stop_requested: None,
     };
     app.select_home();
 
@@ -189,7 +201,7 @@ pub fn run() -> io::Result<()> {
     let (tx, rx) = mpsc::channel();
     spawn_input_thread(tx.clone());
     let (refresh_tx, refresh_rx) = mpsc::channel();
-    spawn_scan_thread(tx, refresh_rx);
+    spawn_scan_thread(tx.clone(), refresh_rx);
 
     let result = loop {
         let drawn = terminal.draw(|frame| {
@@ -209,6 +221,7 @@ pub fn run() -> io::Result<()> {
             }
             Ok(AppEvent::Key(key)) => app.on_key(key),
             Ok(AppEvent::Resize) => {}
+            Ok(AppEvent::Stopped(_port, _result)) => app.refresh_requested = true,
             Err(_) => break Ok(()),
         }
         if app.should_quit {
@@ -217,6 +230,9 @@ pub fn run() -> io::Result<()> {
         if app.refresh_requested {
             app.refresh_requested = false;
             let _ = refresh_tx.send(());
+        }
+        if let Some(listener) = app.stop_requested.take() {
+            spawn_stop_thread(tx.clone(), listener);
         }
     };
 
@@ -253,6 +269,15 @@ fn spawn_scan_thread(tx: mpsc::Sender<AppEvent>, refresh_rx: mpsc::Receiver<()>)
                 break;
             }
         }
+    });
+}
+
+/// Stops `listener` on its own thread, since it can take 6 seconds, and sends back the result.
+fn spawn_stop_thread(tx: mpsc::Sender<AppEvent>, listener: Listener) {
+    thread::spawn(move || {
+        let owners: Vec<&Owner> = listener.owners.iter().collect();
+        let result = stop(&owners, false);
+        let _ = tx.send(AppEvent::Stopped(listener.port, result));
     });
 }
 
@@ -358,6 +383,7 @@ mod tests {
             scan_error: None,
             refresh_requested: false,
             mode: Mode::Browse,
+            stop_requested: None,
         };
 
         let screen = render(&mut app, 80, 10);
@@ -375,6 +401,7 @@ mod tests {
             scan_error: None,
             refresh_requested: false,
             mode: Mode::Browse,
+            stop_requested: None,
         };
 
         let screen = render(&mut app, 80, 10);
@@ -396,6 +423,7 @@ mod tests {
             scan_error: None,
             refresh_requested: false,
             mode: Mode::Browse,
+            stop_requested: None,
         };
 
         // Passes as long as drawing does not panic on a screen too small for the layout.
@@ -423,6 +451,7 @@ mod tests {
             scan_error: None,
             refresh_requested: false,
             mode: Mode::Browse,
+            stop_requested: None,
         };
         app.select_home();
         app
@@ -556,6 +585,7 @@ mod tests {
             scan_error: None,
             refresh_requested: false,
             mode: Mode::Browse,
+            stop_requested: None,
         };
         app.table.select(Some(0));
 
