@@ -141,16 +141,21 @@ impl App {
         self.table.select(Some(self.listeners.len() - 1));
     }
 
-    /// Opens up the popup for the selected listener. Does nothing if its owner is unknown.
+    /// Opens up the popup for the selected listener or shows a message if its owner is unknown.
     fn ask_to_kill(&mut self) {
         let selected = self
             .table
             .selected()
             .and_then(|index| self.listeners.get(index));
-        if let Some(listener) = selected
-            && !listener.owners.is_empty()
-        {
-            self.mode = Mode::ConfirmKill(listener.clone());
+        if let Some(listener) = selected {
+            if listener.owners.is_empty() {
+                self.status = Some((
+                    format!("port {}: owner unknown (try sudo)", listener.port),
+                    Instant::now() + Duration::from_secs(4),
+                ));
+            } else {
+                self.mode = Mode::ConfirmKill(listener.clone());
+            }
         }
     }
 
@@ -482,6 +487,30 @@ mod tests {
         app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
     }
 
+    /// Like `app_with`, but every listener has an owner, so `x` opens the popup.
+    fn app_with_owners(count: u16) -> App {
+        let mut app = app_with(count);
+        for listener in &mut app.listeners {
+            listener.owners.push(Owner {
+                pid: 4242,
+                name: "node".to_string(),
+                command: "node server.js".to_string(),
+                cwd: None,
+                parent_pid: 1,
+                start_time: 100,
+            });
+        }
+        app
+    }
+
+    /// The port the popup asks about, or `None` when no popup is open.
+    fn popup_port(app: &App) -> Option<u16> {
+        match &app.mode {
+            Mode::ConfirmKill(target) => Some(target.port),
+            Mode::Browse => None,
+        }
+    }
+
     #[test]
     fn starts_on_the_first_row() {
         assert_eq!(app_with(3).table.selected(), Some(0));
@@ -660,5 +689,82 @@ mod tests {
         app.set_listeners(vec![listener("127.0.0.1", 3000)]);
 
         assert_eq!(app.table.selected(), Some(0));
+    }
+
+    #[test]
+    fn x_asks_about_the_selected_listener() {
+        let mut app = app_with_owners(3);
+        press(&mut app, KeyCode::Down);
+
+        press(&mut app, KeyCode::Char('x'));
+
+        assert_eq!(popup_port(&app), Some(3001));
+        assert!(app.stop_requested.is_none());
+    }
+
+    #[test]
+    fn x_shows_a_message_when_the_owner_is_unknown() {
+        let mut app = app_with(1);
+
+        press(&mut app, KeyCode::Char('x'));
+
+        assert_eq!(popup_port(&app), None);
+        assert!(render(&mut app, 80, 10).contains("port 3000: owner unknown"));
+    }
+
+    #[test]
+    fn esc_closes_the_popup_and_stops_nothing() {
+        let mut app = app_with_owners(3);
+        press(&mut app, KeyCode::Char('x'));
+
+        press(&mut app, KeyCode::Esc);
+
+        assert_eq!(popup_port(&app), None);
+        assert!(app.stop_requested.is_none());
+        // Outside the popup, Esc quits.
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn y_requests_a_stop_and_closes_the_popup() {
+        let mut app = app_with_owners(3);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char('x'));
+
+        press(&mut app, KeyCode::Char('y'));
+
+        assert_eq!(popup_port(&app), None);
+        let requested = app.stop_requested.as_ref().map(|listener| listener.port);
+        assert_eq!(requested, Some(3001));
+    }
+
+    #[test]
+    fn arrows_do_not_move_the_selection_while_the_popup_is_open() {
+        let mut app = app_with_owners(3);
+        press(&mut app, KeyCode::Char('x'));
+
+        press(&mut app, KeyCode::Down);
+
+        assert_eq!(app.table.selected(), Some(0));
+        assert_eq!(popup_port(&app), Some(3000));
+    }
+
+    #[test]
+    fn popup_keeps_its_target_after_a_refresh() {
+        let mut app = app_with_owners(3);
+        press(&mut app, KeyCode::Char('x'));
+
+        // The target is gone and another listener took its row.
+        app.set_listeners(vec![listener("127.0.0.1", 9000)]);
+
+        assert_eq!(popup_port(&app), Some(3000));
+    }
+
+    #[test]
+    fn popup_does_not_panic_on_a_tiny_screen() {
+        let mut app = app_with_owners(1);
+        press(&mut app, KeyCode::Char('x'));
+
+        render(&mut app, 10, 3);
     }
 }
