@@ -12,6 +12,8 @@ I kept starting a server and finding out that its port was already in use. Then 
 
 `ss -ltnp` shows the port and the PID, but not which project it belongs to. portdash shows the project next to the port, and stops the server with one key and a confirmation.
 
+It was also a way for me to learn Rust with a more hands-on approach.
+
 ## Install
 
 Linux only for now. You need [Rust](https://rustup.rs).
