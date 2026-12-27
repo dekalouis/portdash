@@ -543,6 +543,19 @@ fn draw(frame: &mut Frame, app: &mut App) {
     }
 }
 
+/// Formats seconds with at most two units like 59s, 12m, 2h 14m or 3d 4h.
+fn format_uptime(seconds: u64) -> String {
+    let minutes = seconds / 60;
+    let hours = minutes / 60;
+    let days = hours / 24;
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{minutes}m"),
+        3600..86400 => format!("{hours}h {}m", minutes % 60),
+        _ => format!("{days}d {}h", hours % 24),
+    }
+}
+
 /// A `width` by `height` box in the middle of `area`, smaller if `area` is too small.
 fn centered(area: Rect, width: u16, height: u16) -> Rect {
     let [row] = Layout::vertical([Constraint::Length(height)])
@@ -1153,5 +1166,22 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         app.my_uid = 1001;
         assert!(render(&mut app, 80, 10).contains("none of the 3 rows are yours"));
+    }
+
+    #[test]
+    fn formats_uptime_with_at_most_two_units() {
+        for (seconds, expected) in [
+            (0, "0s"),
+            (59, "59s"),
+            (60, "1m"),
+            (3599, "59m"),
+            (3600, "1h 0m"),
+            (8040, "2h 14m"),
+            (86399, "23h 59m"),
+            (86400, "1d 0h"),
+            (90000, "1d 1h"),
+        ] {
+            assert_eq!(format_uptime(seconds), expected);
+        }
     }
 }

@@ -44,6 +44,13 @@ fn parse_stat(text: &str) -> Option<Stat> {
     })
 }
 
+///Finds the memory in use (`VmRSS`), in KiB, in the text of /proc/<pid>/status.
+///Returns None when the line is missing, as it is for kernel threads.
+fn parse_memory(text: &str) -> Option<u64> {
+    let value = text.lines().find_map(|line| line.strip_prefix("VmRSS:"))?;
+    value.split_whitespace().next()?.parse().ok()
+}
+
 /// Everything portdash knows about one process, gathered from `/proc/<pid>`.
 pub struct ProcessDetails {
     pub stat: Stat,
@@ -131,6 +138,23 @@ mod tests {
     fn rejects_a_non_numeric_parent_pid() {
         let text = format!("1 (bash) {}", REST.replacen("762077", "abc", 1));
         assert!(parse_stat(&text).is_none());
+    }
+
+    #[test]
+    fn reads_the_memory_line() {
+        let text = "Name:\tnode\nVmHWM:\t   50000 kB\nVmRSS:\t   48212 kB\nThreads:\t7\n";
+        assert_eq!(parse_memory(text), Some(48212));
+    }
+
+    #[test]
+    fn memory_is_none_for_a_kernel_thread() {
+        assert_eq!(parse_memory("Name:\tkthreadd\nThreads:\t1\n"), None);
+    }
+
+    #[test]
+    fn memory_is_none_when_it_is_not_a_number() {
+        assert_eq!(parse_memory("VmRSS:\t   lots kB\n"), None);
+        assert_eq!(parse_memory("VmRSS:\n"), None);
     }
 
     #[test]
