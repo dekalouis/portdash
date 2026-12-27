@@ -67,6 +67,12 @@ pub fn system_uptime() -> Option<u64> {
     text.split('.').next()?.parse().ok()
 }
 
+/// The name of a process, from `/proc/<pid>/comm`. `None` if it has exited.
+pub fn process_name(pid: u32) -> Option<String> {
+    let text = fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    Some(text.trim_end().to_string())
+}
+
 /// Reads the details of one process from `/proc/<pid>`.
 ///
 /// Returns `None` if `stat` or `cmdline` cannot be read or parsed, which usually
@@ -175,6 +181,16 @@ mod tests {
         assert_eq!(details.pid, std::process::id());
         assert_eq!(details.cwd, Some(std::env::current_dir().unwrap()));
         assert!(!details.cmdline.is_empty());
+    }
+
+    #[test]
+    fn names_our_own_process_and_not_a_missing_one() {
+        let pid = std::process::id();
+        assert_eq!(
+            process_name(pid),
+            Some(read_details(pid).unwrap().stat.name)
+        );
+        assert_eq!(process_name(u32::MAX), None);
     }
 
     // u32::MAX is above the kernel's PID limit, so no such process can exist

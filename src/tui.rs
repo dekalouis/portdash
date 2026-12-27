@@ -74,7 +74,8 @@ impl SortKey {
     }
 }
 
-/// Everything the dashboard shows. `draw` only reads it, so tests can fill it with fake data.
+/// Everything the dashboard shows. Tests can fill it with fake data. `draw` only changes the
+/// scroll offset and `details_fit`.
 struct App {
     /// The last good scan, replaced every 2 seconds.
     listeners: Vec<Listener>,
@@ -102,6 +103,10 @@ struct App {
     mine_only: bool,
     /// The user whose sockets count as "mine".
     my_uid: u32,
+    /// Whether the details panel is on. A short window hides it anyway.
+    show_details: bool,
+    /// Whether the window was tall enough for the details panel at the last draw.
+    details_fit: bool,
 }
 
 impl App {
@@ -121,6 +126,8 @@ impl App {
             sort: SortKey::Port,
             mine_only: true,
             my_uid,
+            show_details: true,
+            details_fit: true,
         };
         app.select_home();
         app
@@ -165,9 +172,22 @@ impl App {
             KeyCode::Char('R') | KeyCode::Char('r') => self.refresh_requested = true,
             KeyCode::Char('x') => self.ask_to_kill(),
             KeyCode::Char('/') => self.mode = Mode::Filter,
+            KeyCode::Char('i') => self.toggle_details(),
             KeyCode::Char('s') => self.keep_selection(|app| app.sort = app.sort.next()),
             KeyCode::Char('m') => self.keep_selection(|app| app.mine_only = !app.mine_only),
             _ => {}
+        }
+    }
+
+    /// Shows or hides the details panel. In a window too short for it, says so and changes nothing.
+    fn toggle_details(&mut self) {
+        if self.details_fit {
+            self.show_details = !self.show_details;
+        } else {
+            self.status = Some((
+                format!("window too short for details (needs {DETAILS_MIN_WINDOW} lines)"),
+                Instant::now() + Duration::from_secs(4),
+            ));
         }
     }
 
@@ -492,7 +512,12 @@ fn draw(frame: &mut Frame, app: &mut App) {
         .block(Block::bordered().title(app.title()));
 
     // In a short window the table needs the room more than the details do.
-    let details_height = if frame.area().height >= 18 { 8 } else { 0 };
+    app.details_fit = frame.area().height >= DETAILS_MIN_WINDOW;
+    let details_height = if app.show_details && app.details_fit {
+        DETAILS_HEIGHT
+    } else {
+        0
+    };
     let [body, details, footer] = Layout::vertical([
         Constraint::Fill(1),
         Constraint::Length(details_height),
@@ -523,8 +548,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
 
     let text = app
         .selected_listener()
-        .map(details_text)
-        .unwrap_or_default();
+        .map_or_else(|| "no server selected".to_string(), details_text);
     frame.render_widget(
         Paragraph::new(text)
             .wrap(Wrap { trim: false })
@@ -539,7 +563,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
             (Some((message, until)), _) if Instant::now() < *until => message.clone(),
             (_, Some(error)) => format!("scan failed: {error}  q quit"),
             (_, None) => {
-                "↑↓ move  g G ends  / filter  s sort  m mine only  r refresh  x stop  q quit"
+                "↑↓ move  / filter  s sort  m mine only  i details  r refresh  x stop  q quit"
                     .to_string()
             }
         }
@@ -560,23 +584,72 @@ fn draw(frame: &mut Frame, app: &mut App) {
     }
 }
 
+/// Height of the details panel: 7 facts, 2 spare lines for a long command and 2 borders.
+const DETAILS_HEIGHT: u16 = 11;
+
+/// Shortest window that shows the details panel. Leaves one table row and the footer.
+const DETAILS_MIN_WINDOW: u16 = 16;
+
 /// The text of the details panel for one listener. The command comes last because it can be long
 /// enough to run past the bottom of the panel.
 fn details_text(listener: &Listener) -> String {
-    let Some(owner) = listener.owners.first() else {
-        return format!("port {}: owner unknown (try sudo)", listener.port);
+    let user = match &listener.user {
+        Some(name) => format!("{name} (uid {})", listener.uid),
+        None => format!("uid {}", listener.uid),
     };
+    let Some(owner) = listener.owners.first() else {
+        return format!(
+            "port     {} on {}\nuser     {user}\n\nThe process is hidden, usually because it belongs to another user. Run portdash with sudo to see the rest.",
+            listener.port, listener.address
+        );
+    };
+
     let unknown = || "-".to_string();
+    let parent = match &owner.parent_name {
+        Some(name) => format!("{name} (PID {})", owner.parent_pid),
+        None => unknown(),
+    };
+    let project = match (&listener.project, &listener.project_root) {
+        (Some(name), Some(root)) => format!("{name} in {}", root.display()),
+        _ => unknown(),
+    };
     let folder = owner
         .cwd
         .as_ref()
         .map_or_else(unknown, |path| path.display().to_string());
     let uptime = owner.uptime.map_or_else(unknown, format_uptime);
     let memory = owner.memory.map_or_else(unknown, format_memory);
-    // An argument can contain newlines, which would break the layout.
-    let command = owner.command.replace(['\n', '\r'], " ");
 
-    format!("folder   {folder}\nuptime   {uptime}\nmemory   {memory}\ncommand  {command}")
+    let lines = [
+        format!(
+            "process  {} (PID {})",
+            owner.name,
+            format_pids(&listener.owners)
+        ),
+        format!("user     {user}"),
+        format!("parent   {parent}"),
+        format!("project  {project}"),
+        format!("folder   {folder}"),
+        format!("uptime   {uptime}, memory {memory}"),
+        format!("command  {}", owner.command),
+    ];
+    // Names, folders and arguments can contain line breaks, which would break the layout.
+    lines.map(|line| line.replace(['\n', '\r'], " ")).join("\n")
+}
+
+/// Lists the PIDs of all owners, like `10, 11, 12`, cut after 8 so many workers stay on one line.
+fn format_pids(owners: &[Owner]) -> String {
+    const MAX: usize = 8;
+    let mut text = owners
+        .iter()
+        .take(MAX)
+        .map(|owner| owner.pid.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if owners.len() > MAX {
+        text.push_str(&format!(" and {} more", owners.len() - MAX));
+    }
+    text
 }
 
 /// Formats KiB as `512 KB` or `47 MB`.
@@ -637,8 +710,10 @@ mod tests {
                 address: "127.0.0.1".parse().unwrap(),
                 port: 8765,
                 uid: 1000,
+                user: None,
                 owners: Vec::new(),
                 project: Some("demo-app".to_string()),
+                project_root: None,
             }],
             1000,
         );
@@ -665,8 +740,10 @@ mod tests {
                 address: "::1".parse().unwrap(),
                 port: 3000,
                 uid: 1000,
+                user: None,
                 owners: Vec::new(),
                 project: None,
+                project_root: None,
             }],
             1000,
         );
@@ -681,8 +758,10 @@ mod tests {
             address: address.parse().unwrap(),
             port,
             uid: 1000,
+            user: None,
             owners: Vec::new(),
             project: None,
+            project_root: None,
         }
     }
 
@@ -709,6 +788,7 @@ mod tests {
                 command: "node server.js".to_string(),
                 cwd: None,
                 parent_pid: 1,
+                parent_name: Some("nodemon".to_string()),
                 start_time: 100,
                 memory: Some(48212),
                 uptime: Some(8040),
@@ -1245,8 +1325,8 @@ mod tests {
 
         let screen = render(&mut app, 80, 24);
         assert!(screen.contains("command  node server.js"));
-        assert!(screen.contains("uptime   2h 14m"));
-        assert!(screen.contains("memory   47 MB"));
+        assert!(screen.contains("uptime   2h 14m, memory 47 MB"));
+        assert!(screen.contains("parent   nodemon (PID 1)"));
 
         press(&mut app, KeyCode::Down);
         assert!(render(&mut app, 80, 24).contains("command  caddy run"));
@@ -1257,7 +1337,7 @@ mod tests {
         let mut app = app_with_owners(1);
         app.listeners[0].owners[0].command = "word\n".repeat(5000);
 
-        assert!(render(&mut app, 80, 24).contains("memory   47 MB"));
+        assert!(render(&mut app, 80, 24).contains("memory 47 MB"));
     }
 
     #[test]
@@ -1267,6 +1347,72 @@ mod tests {
         let screen = render(&mut app, 80, 10);
 
         assert!(screen.contains("3002"));
-        assert!(!screen.contains("details"));
+        assert!(!screen.contains("node server.js"));
+    }
+
+    #[test]
+    fn details_need_16_lines_and_leave_a_table_row() {
+        let mut app = app_with_owners(1);
+
+        assert!(!render(&mut app, 80, 15).contains("node server.js"));
+
+        let screen = render(&mut app, 80, 16);
+        assert!(screen.contains("node server.js"));
+        assert!(screen.contains("3000"));
+    }
+
+    #[test]
+    fn i_in_a_short_window_says_why_and_keeps_the_details_on() {
+        let mut app = app_with_owners(1);
+        render(&mut app, 80, 15);
+
+        press(&mut app, KeyCode::Char('i'));
+
+        assert!(render(&mut app, 80, 15).contains("window too short for details (needs 16 lines)"));
+        assert!(render(&mut app, 80, 24).contains("node server.js"));
+    }
+
+    #[test]
+    fn i_hides_and_shows_the_details() {
+        let mut app = app_with_owners(1);
+
+        press(&mut app, KeyCode::Char('i'));
+        assert!(!render(&mut app, 80, 24).contains("node server.js"));
+
+        press(&mut app, KeyCode::Char('i'));
+        assert!(render(&mut app, 80, 24).contains("node server.js"));
+    }
+
+    #[test]
+    fn details_of_an_unknown_owner_say_who_and_why() {
+        let mut app = app_with(1);
+        app.listeners[0].user = Some("postgres".to_string());
+
+        let screen = render(&mut app, 80, 24);
+
+        assert!(screen.contains("port     3000 on 127.0.0.1"));
+        assert!(screen.contains("user     postgres (uid 1000)"));
+        assert!(screen.contains("sudo"));
+    }
+
+    #[test]
+    fn details_say_so_when_nothing_is_selected() {
+        assert!(render(&mut app_with(0), 80, 24).contains("no server selected"));
+    }
+
+    #[test]
+    fn details_list_every_pid_up_to_eight() {
+        let mut app = app_with_owners(1);
+        let owner = app.listeners[0].owners[0].clone();
+        app.listeners[0].owners = (10..20)
+            .map(|pid| Owner {
+                pid,
+                ..owner.clone()
+            })
+            .collect();
+
+        let text = details_text(&app.listeners[0]);
+
+        assert!(text.contains("(PID 10, 11, 12, 13, 14, 15, 16, 17 and 2 more)"));
     }
 }

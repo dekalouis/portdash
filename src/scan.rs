@@ -1,11 +1,12 @@
 #![cfg(target_os = "linux")]
 
+use nix::unistd::{Uid, User};
 use serde::Serialize;
-use std::{io, net::IpAddr, path::PathBuf};
+use std::{collections::HashMap, io, net::IpAddr, path::PathBuf};
 
 use crate::{
     parse::{filter_listeners, text_to_entries},
-    process::{attach_owners, read_details, system_uptime},
+    process::{attach_owners, process_name, read_details, system_uptime},
     project::find_project,
     sockets::read_socket_tables,
 };
@@ -25,6 +26,9 @@ pub struct Owner {
     pub cwd: Option<PathBuf>,
     /// Parent process ID, used to find the main process among several owners.
     pub parent_pid: u32,
+    /// Name of the parent process. Only the dashboard shows it.
+    #[serde(skip)]
+    pub parent_name: Option<String>,
     /// Start time in clock ticks since boot. Checked again before killing, so a reused PID
     /// is never signalled. Left out of the JSON because it means nothing outside this machine.
     #[serde(skip)]
@@ -45,10 +49,16 @@ pub struct Listener {
     /// User ID that owns the socket. The dashboard uses it to hide other users' sockets.
     #[serde(skip)]
     pub uid: u32,
+    /// Name of that user, or `None` when the system has no name for it. Only the dashboard shows it.
+    #[serde(skip)]
+    pub user: Option<String>,
     /// Processes holding the socket. Empty when the owner cannot be read (another user's process).
     pub owners: Vec<Owner>,
     /// Project of the first owner that has one.
     pub project: Option<String>,
+    /// Folder of that project. Only the dashboard shows it.
+    #[serde(skip)]
+    pub project_root: Option<PathBuf>,
 }
 
 /// Reads every listening TCP socket with its owners and project, sorted by port.
@@ -68,6 +78,8 @@ pub fn scan() -> io::Result<Vec<Listener>> {
     let now = system_uptime();
     let home = std::env::var("HOME").ok().map(PathBuf::from);
     let mut listeners: Vec<Listener> = Vec::new();
+    // Most sockets share a few users, and a lookup can be slow on company networks.
+    let mut users: HashMap<u32, Option<String>> = HashMap::new();
 
     for socket in &sockets {
         let mut owners = Vec::new();
@@ -87,7 +99,7 @@ pub fn scan() -> io::Result<Vec<Listener>> {
 
             if project.is_none() {
                 project = match &details.cwd {
-                    Some(path) => find_project(path, home.as_deref()).map(|(_, name)| name),
+                    Some(path) => find_project(path, home.as_deref()),
                     None => None,
                 };
             }
@@ -98,21 +110,34 @@ pub fn scan() -> io::Result<Vec<Listener>> {
                 command,
                 cwd: details.cwd,
                 parent_pid: details.stat.parent_pid,
+                parent_name: process_name(details.stat.parent_pid),
                 start_time: details.stat.start_time,
                 memory: details.memory,
                 uptime: now
                     .map(|now| now.saturating_sub(details.stat.start_time / TICKS_PER_SECOND)),
             });
         }
+        let user = users
+            .entry(socket.uid)
+            .or_insert_with(|| user_name(socket.uid))
+            .clone();
+        let (project_root, project) = project.unzip();
         listeners.push(Listener {
             address: socket.address,
             port: socket.port,
             uid: socket.uid,
+            user,
             owners,
             project,
+            project_root,
         });
     }
     Ok(listeners)
+}
+
+fn user_name(uid: u32) -> Option<String> {
+    let user = User::from_uid(Uid::from_raw(uid)).ok()??;
+    Some(user.name)
 }
 
 impl Listener {
