@@ -6,7 +6,7 @@ use ratatui::{
     Frame,
     layout::{Constraint, Flex, Layout, Rect},
     style::{Modifier, Style},
-    widgets::{Block, Clear, Paragraph, Row, Table, TableState},
+    widgets::{Block, Clear, Paragraph, Row, Table, TableState, Wrap},
 };
 use std::{
     cmp::Reverse,
@@ -491,8 +491,14 @@ fn draw(frame: &mut Frame, app: &mut App) {
         .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED))
         .block(Block::bordered().title(app.title()));
 
-    let [body, footer] =
-        Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
+    // In a short window the table needs the room more than the details do.
+    let details_height = if frame.area().height >= 18 { 8 } else { 0 };
+    let [body, details, footer] = Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(details_height),
+        Constraint::Length(1),
+    ])
+    .areas(frame.area());
 
     let empty_message = if app.listeners.is_empty() {
         Some("nothing is listening".to_string())
@@ -514,6 +520,17 @@ fn draw(frame: &mut Frame, app: &mut App) {
             centered(body, body.width.saturating_sub(2), 1),
         );
     }
+
+    let text = app
+        .selected_listener()
+        .map(details_text)
+        .unwrap_or_default();
+    frame.render_widget(
+        Paragraph::new(text)
+            .wrap(Wrap { trim: false })
+            .block(Block::bordered().title("details")),
+        details,
+    );
 
     let footer_text = if let Mode::Filter = app.mode {
         format!("/{}  Enter keep  Esc clear", app.filter)
@@ -540,6 +557,33 @@ fn draw(frame: &mut Frame, app: &mut App) {
             Paragraph::new(text).block(Block::bordered().title("Stop this?")),
             area,
         );
+    }
+}
+
+/// The text of the details panel for one listener. The command comes last because it can be long
+/// enough to run past the bottom of the panel.
+fn details_text(listener: &Listener) -> String {
+    let Some(owner) = listener.owners.first() else {
+        return format!("port {}: owner unknown (try sudo)", listener.port);
+    };
+    let unknown = || "-".to_string();
+    let folder = owner
+        .cwd
+        .as_ref()
+        .map_or_else(unknown, |path| path.display().to_string());
+    let uptime = owner.uptime.map_or_else(unknown, format_uptime);
+    let memory = owner.memory.map_or_else(unknown, format_memory);
+    // An argument can contain newlines, which would break the layout.
+    let command = owner.command.replace(['\n', '\r'], " ");
+
+    format!("folder   {folder}\nuptime   {uptime}\nmemory   {memory}\ncommand  {command}")
+}
+
+/// Formats KiB as `512 KB` or `47 MB`.
+fn format_memory(kib: u64) -> String {
+    match kib {
+        0..1024 => format!("{kib} KB"),
+        _ => format!("{} MB", kib / 1024),
     }
 }
 
@@ -1185,5 +1229,44 @@ mod tests {
         ] {
             assert_eq!(format_uptime(seconds), expected);
         }
+    }
+
+    #[test]
+    fn formats_memory_in_kb_or_mb() {
+        assert_eq!(format_memory(1023), "1023 KB");
+        assert_eq!(format_memory(1024), "1 MB");
+        assert_eq!(format_memory(48212), "47 MB");
+    }
+
+    #[test]
+    fn details_follow_the_selected_row() {
+        let mut app = app_with_owners(2);
+        app.listeners[1].owners[0].command = "caddy run".to_string();
+
+        let screen = render(&mut app, 80, 24);
+        assert!(screen.contains("command  node server.js"));
+        assert!(screen.contains("uptime   2h 14m"));
+        assert!(screen.contains("memory   47 MB"));
+
+        press(&mut app, KeyCode::Down);
+        assert!(render(&mut app, 80, 24).contains("command  caddy run"));
+    }
+
+    #[test]
+    fn very_long_command_does_not_panic_or_hide_the_rest() {
+        let mut app = app_with_owners(1);
+        app.listeners[0].owners[0].command = "word\n".repeat(5000);
+
+        assert!(render(&mut app, 80, 24).contains("memory   47 MB"));
+    }
+
+    #[test]
+    fn short_window_shows_the_table_and_no_details() {
+        let mut app = app_with_owners(3);
+
+        let screen = render(&mut app, 80, 10);
+
+        assert!(screen.contains("3002"));
+        assert!(!screen.contains("details"));
     }
 }
