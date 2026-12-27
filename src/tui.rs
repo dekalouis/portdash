@@ -36,6 +36,8 @@ enum Mode {
     Browse,
     /// A popup asks whether to stop this listener.
     ConfirmKill(Listener),
+    /// Keys are typed into the filter.
+    Filter,
 }
 
 /// Everything the dashboard shows. `draw` only reads it, so tests can fill it with fake data.
@@ -59,6 +61,8 @@ struct App {
     /// The port being stopped right now. Only one stop runs at a time, since a second SIGTERM can
     /// make a server skip its clean shutdown.
     stopping: Option<u16>,
+    /// Text typed after `/` only matching rows are shown. Empty string shows everything.
+    filter: String,
 }
 
 impl App {
@@ -82,6 +86,12 @@ impl App {
             return;
         }
 
+        // Before `wants_quit`, so `q` can be typed.
+        if let Mode::Filter = self.mode {
+            self.on_filter_key(key);
+            return;
+        }
+
         if wants_quit(key) {
             self.should_quit = true;
             return;
@@ -94,42 +104,59 @@ impl App {
             KeyCode::End | KeyCode::Char('G') => self.select_end(),
             KeyCode::Char('R') | KeyCode::Char('r') => self.refresh_requested = true,
             KeyCode::Char('x') => self.ask_to_kill(),
+            KeyCode::Char('/') => self.mode = Mode::Filter,
+            _ => {}
+        }
+    }
+
+    /// Edits the filter while it is being typed. The rows narrow on every key.
+    fn on_filter_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Char('c') if ctrl => self.should_quit = true,
+            KeyCode::Char(letter) if !ctrl => self.keep_selection(|app| app.filter.push(letter)),
+            KeyCode::Backspace => self.keep_selection(|app| {
+                app.filter.pop();
+            }),
+            KeyCode::Enter => self.mode = Mode::Browse,
+            KeyCode::Esc => {
+                self.keep_selection(|app| app.filter.clear());
+                self.mode = Mode::Browse;
+            }
             _ => {}
         }
     }
 
     /// Selects the next row, wrapping from the last row to the first.
     fn select_next(&mut self) {
-        if self.listeners.is_empty() {
+        let len = self.visible().len();
+        if len == 0 {
             self.table.select(None);
             return;
         }
-        let next = self
-            .table
-            .selected()
-            .map_or(0, |index| (index + 1) % self.listeners.len());
+        let next = self.table.selected().map_or(0, |index| (index + 1) % len);
         self.table.select(Some(next));
     }
 
     /// Selects the previous row, wrapping from the first row to the last. Adds `len - 1`
     /// instead of subtracting 1, so row 0 never underflows.
     fn select_prev(&mut self) {
-        if self.listeners.is_empty() {
+        let len = self.visible().len();
+        if len == 0 {
             self.table.select(None);
             return;
         }
         let prev = self
             .table
             .selected()
-            .map_or(self.listeners.len() - 1, |index| {
-                (index + self.listeners.len() - 1) % self.listeners.len()
-            });
+            .map_or(len - 1, |index| (index + len - 1) % len);
         self.table.select(Some(prev));
     }
 
     /// Selects the first row. Also called once at startup.
     fn select_home(&mut self) {
-        if self.listeners.is_empty() {
+        let len = self.visible().len();
+        if len == 0 {
             self.table.select(None);
             return;
         }
@@ -138,11 +165,33 @@ impl App {
 
     /// Selects the last row.
     fn select_end(&mut self) {
-        if self.listeners.is_empty() {
+        let len = self.visible().len();
+        if len == 0 {
             self.table.select(None);
             return;
         }
-        self.table.select(Some(self.listeners.len() - 1));
+        self.table.select(Some(len - 1));
+    }
+
+    /// The rows on screen: listeners whose port, process or project contains the filter
+    fn visible(&self) -> Vec<&Listener> {
+        let query = self.filter.to_lowercase();
+        self.listeners
+            .iter()
+            .filter(|listener| {
+                let [port, _, _, process, project] = listener.cells();
+                port.contains(&query)
+                    || process.to_lowercase().contains(&query)
+                    || project.to_lowercase().contains(&query)
+            })
+            .collect()
+    }
+
+    /// The highlighted listener. Always use this, since the row number counts visible rows and not
+    /// `listeners`.
+    fn selected_listener(&self) -> Option<&Listener> {
+        let index = self.table.selected()?;
+        self.visible().get(index).copied()
     }
 
     /// Opens up the popup for the selected listener or shows a message if its owner is unknown
@@ -155,18 +204,14 @@ impl App {
             ));
             return;
         }
-        let selected = self
-            .table
-            .selected()
-            .and_then(|index| self.listeners.get(index));
-        if let Some(listener) = selected {
+        if let Some(listener) = self.selected_listener().cloned() {
             if listener.owners.is_empty() {
                 self.status = Some((
                     format!("port {}: owner unknown (try sudo)", listener.port),
                     Instant::now() + Duration::from_secs(4),
                 ));
             } else {
-                self.mode = Mode::ConfirmKill(listener.clone());
+                self.mode = Mode::ConfirmKill(listener);
             }
         }
     }
@@ -182,24 +227,29 @@ impl App {
         self.status = Some((message, Instant::now() + Duration::from_secs(4)));
     }
 
-    /// replaces the list after a scan and keeps the highlight on the same listener, found by its
-    /// address and port, even if the row moved.
+    /// Replaces the list after a scan.
     fn set_listeners(&mut self, listeners: Vec<Listener>) {
+        self.keep_selection(|app| app.listeners = listeners);
+    }
+
+    /// Runs `change`, which may move or hide rows, and keeps the highlight on the same listener,
+    /// found by its address and port. If it is no longer visible, keeps the same row number.
+    fn keep_selection(&mut self, change: impl FnOnce(&mut App)) {
         let old_index = self.table.selected();
-        let selected = old_index
-            .and_then(|index| self.listeners.get(index))
+        let selected = self
+            .selected_listener()
             .map(|listener| (listener.address, listener.port));
 
-        self.listeners = listeners;
+        change(self);
 
         let new_index = selected.and_then(|(address, port)| {
-            self.listeners
+            self.visible()
                 .iter()
                 .position(|listener| (listener.address, listener.port) == (address, port))
         });
 
         let fallback = self
-            .listeners
+            .visible()
             .len()
             .checked_sub(1)
             .map(|last| old_index.unwrap_or(0).min(last));
@@ -230,6 +280,7 @@ pub fn run() -> io::Result<()> {
         stop_requested: None,
         status: None,
         stopping: None,
+        filter: String::new(),
     };
     app.select_home();
 
@@ -322,8 +373,8 @@ fn spawn_stop_thread(tx: mpsc::Sender<AppEvent>, listener: Listener) {
 /// listens, plus a one-line footer. Makes no system calls, since it runs on every frame.
 fn draw(frame: &mut Frame, app: &mut App) {
     let rows = app
-        .listeners
-        .iter()
+        .visible()
+        .into_iter()
         .map(|listener| Row::new(listener.cells()));
 
     let widths = [
@@ -356,10 +407,16 @@ fn draw(frame: &mut Frame, app: &mut App) {
     } else {
         frame.render_stateful_widget(table, body, &mut app.table);
     }
-    let footer_text = match (&app.status, &app.scan_error) {
-        (Some((message, until)), _) if Instant::now() < *until => message.clone(),
-        (_, Some(error)) => format!("scan failed: {error}  q quit"),
-        (_, None) => "↑↓ jk move  g G first/last  r refresh  x stop  q quit".to_string(),
+    let footer_text = if let Mode::Filter = app.mode {
+        format!("/{}  Enter keep  Esc clear", app.filter)
+    } else {
+        match (&app.status, &app.scan_error) {
+            (Some((message, until)), _) if Instant::now() < *until => message.clone(),
+            (_, Some(error)) => format!("scan failed: {error}  q quit"),
+            (_, None) => {
+                "↑↓ jk move  g G first/last  / filter  r refresh  x stop  q quit".to_string()
+            }
+        }
     };
     frame.render_widget(Paragraph::new(footer_text), footer);
 
@@ -424,6 +481,7 @@ mod tests {
             stop_requested: None,
             status: None,
             stopping: None,
+            filter: String::new(),
         };
 
         let screen = render(&mut app, 80, 10);
@@ -444,6 +502,7 @@ mod tests {
             stop_requested: None,
             status: None,
             stopping: None,
+            filter: String::new(),
         };
 
         let screen = render(&mut app, 80, 10);
@@ -468,6 +527,7 @@ mod tests {
             stop_requested: None,
             status: None,
             stopping: None,
+            filter: String::new(),
         };
 
         // Passes as long as drawing does not panic on a screen too small for the layout.
@@ -498,6 +558,7 @@ mod tests {
             stop_requested: None,
             status: None,
             stopping: None,
+            filter: String::new(),
         };
         app.select_home();
         app
@@ -528,7 +589,7 @@ mod tests {
     fn popup_port(app: &App) -> Option<u16> {
         match &app.mode {
             Mode::ConfirmKill(target) => Some(target.port),
-            Mode::Browse => None,
+            Mode::Browse | Mode::Filter => None,
         }
     }
 
@@ -658,6 +719,7 @@ mod tests {
             stop_requested: None,
             status: None,
             stopping: None,
+            filter: String::new(),
         };
         app.table.select(Some(0));
 
@@ -787,6 +849,54 @@ mod tests {
     }
 
     #[test]
+    fn x_asks_about_the_visible_row_when_a_filter_is_active() {
+        let mut app = app_with_owners(5);
+        app.filter = "3003".to_string();
+        app.select_home();
+
+        press(&mut app, KeyCode::Char('x'));
+
+        assert_eq!(popup_port(&app), Some(3003));
+    }
+
+    #[test]
+    fn moving_stays_on_the_visible_rows() {
+        // Visible: 3010 and 3011.
+        let mut app = app_with(12);
+        app.filter = "301".to_string();
+        app.select_home();
+
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.table.selected(), Some(1));
+
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.table.selected(), Some(0));
+
+        press(&mut app, KeyCode::Char('G'));
+        assert_eq!(app.table.selected(), Some(1));
+    }
+
+    #[test]
+    fn selection_follows_the_listener_after_a_refresh_with_a_filter() {
+        // Visible: 5432 on both addresses. Selected: the second one.
+        let mut app = app_with(3);
+        app.listeners.push(listener("127.0.0.1", 5432));
+        app.listeners.push(listener("::1", 5432));
+        app.filter = "5432".to_string();
+        app.table.select(Some(1));
+
+        app.set_listeners(vec![
+            listener("127.0.0.1", 3000),
+            listener("::1", 5432),
+            listener("127.0.0.1", 5432),
+        ]);
+
+        let selected = app.selected_listener().map(|listener| listener.address);
+        assert_eq!(selected, Some("::1".parse().unwrap()));
+        assert_eq!(app.table.selected(), Some(0));
+    }
+
+    #[test]
     fn arrows_do_not_move_the_selection_while_the_popup_is_open() {
         let mut app = app_with_owners(3);
         press(&mut app, KeyCode::Char('x'));
@@ -814,5 +924,73 @@ mod tests {
         press(&mut app, KeyCode::Char('x'));
 
         render(&mut app, 10, 3);
+    }
+
+    /// Sends each letter of `text` as a key press.
+    fn type_text(app: &mut App, text: &str) {
+        for letter in text.chars() {
+            press(app, KeyCode::Char(letter));
+        }
+    }
+
+    #[test]
+    fn typing_in_the_filter_narrows_the_rows_and_ignores_case() {
+        let mut app = app_with(2);
+        app.listeners[1].project = Some("Shop-Frontend".to_string());
+
+        type_text(&mut app, "/sHoP");
+
+        let ports: Vec<u16> = app.visible().iter().map(|row| row.port).collect();
+        assert_eq!(ports, [3001]);
+    }
+
+    #[test]
+    fn action_keys_are_plain_text_in_the_filter() {
+        let mut app = app_with_owners(3);
+
+        type_text(&mut app, "/qxjr");
+
+        assert_eq!(app.filter, "qxjr");
+        assert!(!app.should_quit);
+        assert!(!app.refresh_requested);
+        assert_eq!(popup_port(&app), None);
+    }
+
+    #[test]
+    fn ctrl_c_quits_from_the_filter() {
+        let mut app = app_with(1);
+        type_text(&mut app, "/");
+
+        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+
+        assert!(app.should_quit);
+        assert_eq!(app.filter, "");
+    }
+
+    #[test]
+    fn enter_keeps_the_filter_and_turns_keys_back_on() {
+        let mut app = app_with_owners(3);
+        type_text(&mut app, "/3001z");
+        press(&mut app, KeyCode::Backspace);
+
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('x'));
+
+        assert_eq!(app.filter, "3001");
+        assert_eq!(popup_port(&app), Some(3001));
+    }
+
+    #[test]
+    fn esc_clears_the_filter_and_keeps_the_selected_listener() {
+        let mut app = app_with(3);
+        type_text(&mut app, "/3002");
+        assert_eq!(app.table.selected(), Some(0));
+
+        press(&mut app, KeyCode::Esc);
+
+        assert_eq!(app.filter, "");
+        assert!(!app.should_quit);
+        // 3002 is the third row again.
+        assert_eq!(app.table.selected(), Some(2));
     }
 }
