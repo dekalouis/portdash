@@ -33,6 +33,9 @@ pub struct Owner {
 pub struct Listener {
     pub address: IpAddr,
     pub port: u16,
+    /// User ID that owns the socket. The dashboard uses it to hide other users' sockets.
+    #[serde(skip)]
+    pub uid: u32,
     /// Processes holding the socket. Empty when the owner cannot be read (another user's process).
     pub owners: Vec<Owner>,
     /// Project of the first owner that has one.
@@ -91,6 +94,7 @@ pub fn scan() -> io::Result<Vec<Listener>> {
         listeners.push(Listener {
             address: socket.address,
             port: socket.port,
+            uid: socket.uid,
             owners,
             project,
         });

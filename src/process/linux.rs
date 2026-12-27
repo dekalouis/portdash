@@ -12,6 +12,7 @@ pub fn attach_owners(entries: &[TcpEntry]) -> io::Result<Vec<Socket>> {
         .map(|entry| Socket {
             address: entry.address,
             port: entry.port,
+            uid: entry.uid,
             pids: owners.get(&entry.inode).cloned().unwrap_or_default(),
         })
         .collect())

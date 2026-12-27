@@ -22,13 +22,14 @@ Work in progress. I'm building it stage by stage as a way to learn Rust and syst
 - [x] Stage 13: move through the list (arrows or `j`/`k` move a highlighted row and wrap around at both ends, `g`/`Home` and `G`/`End` jump to the first and last row, and the table scrolls to keep the selection visible. Key handling is tested without a terminal. Page keys are left out for now)
 - [x] Stage 14: live refresh (a scan thread and an input thread send messages to the main loop over a channel, so the table updates every 2 seconds and a slow scan never blocks the keys. The selection follows the same address and port when rows move, `r` refreshes right away, and a failed scan keeps the last list and shows the error in the footer)
 - [x] Stage 15: stop from the dashboard (`x` opens a popup for the selected server, `y` stops it on a background thread with the same code as `portdash kill`, and the footer shows the progress and the result. The target is fixed when the popup opens, so a refresh can't change what gets stopped. macOS not done yet)
+- [x] Stage 16: filter and sort (`/` filters by port, process or project while you type, `s` changes the order, and `m` shows or hides other users' ports. The title counts the visible rows, and moving, refreshing and stopping all use only those rows. macOS not done yet)
 
 ### Progress per device
 
 | Device | Last finished stage |
 |---|---|
 | macOS | Stage 6 |
-| Linux | Stage 15 |
+| Linux | Stage 16 |
 
 ## Run
 
@@ -61,6 +62,8 @@ Without `sudo` you can only read your own processes, so other users' sockets sho
 `kill <port>` lists every process holding the port and asks `stop it? [y/N]` (skip it with `--yes`). It sends SIGTERM to the main process, meaning an owner whose parent is not also an owner, so a server with workers can shut them down itself. If anything is still running after 5 seconds, every remaining owner gets SIGKILL. `--force` sends SIGKILL right away. Before each signal it refuses PID 0, 1 and its own PID, and re-reads the process start time, so a PID that was reused by another process is skipped. A zombie (exited, waiting for its parent) counts as stopped. It exits with 1 if nothing is listening, the owner belongs to another user, or something could not be stopped. Known limit: a PID can still be reused in the tiny gap between the check and the signal, which a pidfd would close.
 
 Running `portdash` with no command opens the dashboard: the same columns as `portdash list` in a bordered table, refreshed every 2 seconds, or right away with `r`. The arrow keys or `j`/`k` move the highlighted row and wrap around at the ends, `g`/`Home` and `G`/`End` jump to the first and last row, and the table scrolls to keep the selection in view. The highlight stays on the same server when rows move, and on the same row number if that server stops. If a scan fails, the last list stays on screen and the footer shows the error. A release build uses about 0.7% of one CPU core when idle on my machine. `q`, `Esc` or `Ctrl+C` quits. It needs a terminal, so piping it, like `portdash | cat`, prints a message pointing to `portdash list` and exits with 1.
+
+`/` starts a filter: the rows narrow as you type, matching the port, process or project in any letter case. `Enter` keeps the filter, and `Esc` clears it. `s` cycles the order through port, process, project and newest (the most recently started process first). At startup only your own ports are shown, which hides most system services, and `m` shows every user's. Under `sudo`, "yours" still means the user who ran `sudo`. The title says what you are looking at, like `portdash: 3 of 12 shown, sort: port, mine only`.
 
 `x` stops the selected server (`k` already means up). A popup shows its port, address, process and project, and waits for `y` to stop it or `n`/`Esc` to cancel. Stopping works like `portdash kill` without `--force`: SIGTERM first, then SIGKILL if it is still running after 5 seconds. The dashboard stays usable in the meantime, but only one stop runs at a time, so pressing `x` again shows `already stopping port 8765, please wait`. The footer shows `stopping port 8765...` and then the result for about 4 seconds, and the row goes away as soon as the stop finishes. If the owner is unknown, there is no popup, and the footer suggests `sudo` instead.
 

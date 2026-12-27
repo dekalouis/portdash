@@ -1,6 +1,7 @@
 //! The full-screen dashboard, opened by `portdash` with no command.
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use nix::unistd::getuid;
 use ratatui::{
     Frame,
     layout::{Constraint, Flex, Layout, Rect},
@@ -8,6 +9,8 @@ use ratatui::{
     widgets::{Block, Clear, Paragraph, Row, Table, TableState},
 };
 use std::{
+    cmp::Reverse,
+    env,
     io::{self, IsTerminal},
     sync::mpsc::{self, RecvTimeoutError},
     thread,
@@ -40,6 +43,37 @@ enum Mode {
     Filter,
 }
 
+/// The order of the rows. Rows without the sorted value come last.
+#[derive(Clone, Copy)]
+enum SortKey {
+    Port,
+    Process,
+    Project,
+    /// The most recently started process first.
+    Newest,
+}
+
+impl SortKey {
+    /// The key after this one, going back to the first at the end.
+    fn next(self) -> SortKey {
+        match self {
+            SortKey::Port => SortKey::Process,
+            SortKey::Process => SortKey::Project,
+            SortKey::Project => SortKey::Newest,
+            SortKey::Newest => SortKey::Port,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            SortKey::Port => "port",
+            SortKey::Process => "process",
+            SortKey::Project => "project",
+            SortKey::Newest => "newest",
+        }
+    }
+}
+
 /// Everything the dashboard shows. `draw` only reads it, so tests can fill it with fake data.
 struct App {
     /// The last good scan, replaced every 2 seconds.
@@ -61,11 +95,37 @@ struct App {
     /// The port being stopped right now. Only one stop runs at a time, since a second SIGTERM can
     /// make a server skip its clean shutdown.
     stopping: Option<u16>,
-    /// Text typed after `/` only matching rows are shown. Empty string shows everything.
+    /// Text typed after `/`. Only matching rows are shown. Empty string shows everything.
     filter: String,
+    sort: SortKey,
+    /// Hides sockets of other users, which are mostly system services.
+    mine_only: bool,
+    /// The user whose sockets count as "mine".
+    my_uid: u32,
 }
 
 impl App {
+    /// The state at startup: the first row selected, only `my_uid`'s sockets, sorted by port.
+    fn new(listeners: Vec<Listener>, my_uid: u32) -> App {
+        let mut app = App {
+            listeners,
+            table: TableState::default(),
+            should_quit: false,
+            scan_error: None,
+            refresh_requested: false,
+            mode: Mode::Browse,
+            stop_requested: None,
+            status: None,
+            stopping: None,
+            filter: String::new(),
+            sort: SortKey::Port,
+            mine_only: true,
+            my_uid,
+        };
+        app.select_home();
+        app
+    }
+
     /// Changes state in response to a key: quit, or move the selection. Draws nothing, so
     /// tests can call it directly.
     fn on_key(&mut self, key: KeyEvent) {
@@ -105,6 +165,8 @@ impl App {
             KeyCode::Char('R') | KeyCode::Char('r') => self.refresh_requested = true,
             KeyCode::Char('x') => self.ask_to_kill(),
             KeyCode::Char('/') => self.mode = Mode::Filter,
+            KeyCode::Char('s') => self.keep_selection(|app| app.sort = app.sort.next()),
+            KeyCode::Char('m') => self.keep_selection(|app| app.mine_only = !app.mine_only),
             _ => {}
         }
     }
@@ -173,18 +235,57 @@ impl App {
         self.table.select(Some(len - 1));
     }
 
-    /// The rows on screen: listeners whose port, process or project contains the filter
+    /// The rows on screen: listeners that pass the "mine only" switch and whose port, process or
+    /// project contains the filter, in the current sort order.
     fn visible(&self) -> Vec<&Listener> {
         let query = self.filter.to_lowercase();
-        self.listeners
+        let mut rows: Vec<&Listener> = self
+            .listeners
             .iter()
+            .filter(|listener| !self.mine_only || listener.uid == self.my_uid)
             .filter(|listener| {
                 let [port, _, _, process, project] = listener.cells();
                 port.contains(&query)
                     || process.to_lowercase().contains(&query)
                     || project.to_lowercase().contains(&query)
             })
-            .collect()
+            .collect();
+
+        // Equal rows fall back to port and address, so they never swap places between scans.
+        // `is_none` comes first in the key because `false` sorts before `true`.
+        match self.sort {
+            SortKey::Port => rows.sort_by_key(|row| (row.port, row.address)),
+            SortKey::Process => rows.sort_by_cached_key(|row| {
+                let name = row.owners.first().map(|owner| owner.name.to_lowercase());
+                (name.is_none(), name, row.port, row.address)
+            }),
+            SortKey::Project => rows.sort_by_cached_key(|row| {
+                let project = row.project.as_ref().map(|name| name.to_lowercase());
+                (project.is_none(), project, row.port, row.address)
+            }),
+            SortKey::Newest => rows.sort_by_key(|row| {
+                let start_time = row.owners.first().map(|owner| owner.start_time);
+                (Reverse(start_time), row.port, row.address)
+            }),
+        }
+        rows
+    }
+
+    /// The table title: how many rows are shown and why others are not.
+    fn title(&self) -> String {
+        let mut title = format!(
+            "portdash: {} of {} shown, sort: {}",
+            self.visible().len(),
+            self.listeners.len(),
+            self.sort.label()
+        );
+        if self.mine_only {
+            title.push_str(", mine only");
+        }
+        if !self.filter.is_empty() {
+            title.push_str(&format!(", filter: {}", self.filter));
+        }
+        title
     }
 
     /// The highlighted listener. Always use this, since the row number counts visible rows and not
@@ -270,19 +371,7 @@ pub fn run() -> io::Result<()> {
         ));
     }
 
-    let mut app = App {
-        listeners: scan::scan()?,
-        table: TableState::default(),
-        should_quit: false,
-        scan_error: None,
-        refresh_requested: false,
-        mode: Mode::Browse,
-        stop_requested: None,
-        status: None,
-        stopping: None,
-        filter: String::new(),
-    };
-    app.select_home();
+    let mut app = App::new(scan::scan()?, my_uid());
 
     let mut terminal = ratatui::init();
 
@@ -326,6 +415,15 @@ pub fn run() -> io::Result<()> {
 
     ratatui::restore();
     result
+}
+
+/// The user ID of the person running portdash. Under `sudo` that is the user who typed the
+/// command and not root, so their own servers still count as theirs.
+fn my_uid() -> u32 {
+    env::var("SUDO_UID")
+        .ok()
+        .and_then(|uid| uid.parse().ok())
+        .unwrap_or_else(|| getuid().as_raw())
 }
 
 /// Waits for keyboard and resize events on its own thread and forwards them to the main loop.
@@ -391,22 +489,32 @@ fn draw(frame: &mut Frame, app: &mut App) {
                 .style(Style::new().add_modifier(Modifier::BOLD)),
         )
         .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED))
-        .block(Block::bordered().title("portdash"));
+        .block(Block::bordered().title(app.title()));
 
     let [body, footer] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
 
-    if app.listeners.is_empty() {
-        let [_, middle, _] = Layout::vertical([
-            Constraint::Fill(1),
-            Constraint::Length(1),
-            Constraint::Fill(1),
-        ])
-        .areas(body);
-        frame.render_widget(Paragraph::new("nothing is listening").centered(), middle);
+    let empty_message = if app.listeners.is_empty() {
+        Some("nothing is listening".to_string())
+    } else if app.visible().is_empty() {
+        let hidden = app.listeners.len();
+        Some(match (app.filter.is_empty(), app.mine_only) {
+            (true, _) => format!("none of the {hidden} rows are yours (m shows all users)"),
+            (false, true) => format!("no match, {hidden} rows hidden (m shows all users)"),
+            (false, false) => format!("no match, {hidden} rows hidden"),
+        })
     } else {
-        frame.render_stateful_widget(table, body, &mut app.table);
+        None
+    };
+
+    frame.render_stateful_widget(table, body, &mut app.table);
+    if let Some(message) = empty_message {
+        frame.render_widget(
+            Paragraph::new(message).centered(),
+            centered(body, body.width.saturating_sub(2), 1),
+        );
     }
+
     let footer_text = if let Mode::Filter = app.mode {
         format!("/{}  Enter keep  Esc clear", app.filter)
     } else {
@@ -414,7 +522,8 @@ fn draw(frame: &mut Frame, app: &mut App) {
             (Some((message, until)), _) if Instant::now() < *until => message.clone(),
             (_, Some(error)) => format!("scan failed: {error}  q quit"),
             (_, None) => {
-                "↑↓ jk move  g G first/last  / filter  r refresh  x stop  q quit".to_string()
+                "↑↓ move  g G ends  / filter  s sort  m mine only  r refresh  x stop  q quit"
+                    .to_string()
             }
         }
     };
@@ -466,23 +575,16 @@ mod tests {
 
     #[test]
     fn shows_port_and_project() {
-        let mut app = App {
-            listeners: vec![Listener {
+        let mut app = App::new(
+            vec![Listener {
                 address: "127.0.0.1".parse().unwrap(),
                 port: 8765,
+                uid: 1000,
                 owners: Vec::new(),
                 project: Some("demo-app".to_string()),
             }],
-            table: TableState::default(),
-            should_quit: false,
-            scan_error: None,
-            refresh_requested: false,
-            mode: Mode::Browse,
-            stop_requested: None,
-            status: None,
-            stopping: None,
-            filter: String::new(),
-        };
+            1000,
+        );
 
         let screen = render(&mut app, 80, 10);
 
@@ -492,18 +594,7 @@ mod tests {
 
     #[test]
     fn shows_a_message_when_nothing_listens() {
-        let mut app = App {
-            listeners: Vec::new(),
-            table: TableState::default(),
-            should_quit: false,
-            scan_error: None,
-            refresh_requested: false,
-            mode: Mode::Browse,
-            stop_requested: None,
-            status: None,
-            stopping: None,
-            filter: String::new(),
-        };
+        let mut app = App::new(Vec::new(), 1000);
 
         let screen = render(&mut app, 80, 10);
 
@@ -512,23 +603,16 @@ mod tests {
 
     #[test]
     fn tiny_terminal_does_not_panic() {
-        let mut app = App {
-            listeners: vec![Listener {
+        let mut app = App::new(
+            vec![Listener {
                 address: "::1".parse().unwrap(),
                 port: 3000,
+                uid: 1000,
                 owners: Vec::new(),
                 project: None,
             }],
-            table: TableState::default(),
-            should_quit: false,
-            scan_error: None,
-            refresh_requested: false,
-            mode: Mode::Browse,
-            stop_requested: None,
-            status: None,
-            stopping: None,
-            filter: String::new(),
-        };
+            1000,
+        );
 
         // Passes as long as drawing does not panic on a screen too small for the layout.
         render(&mut app, 10, 3);
@@ -539,6 +623,7 @@ mod tests {
         Listener {
             address: address.parse().unwrap(),
             port,
+            uid: 1000,
             owners: Vec::new(),
             project: None,
         }
@@ -546,22 +631,10 @@ mod tests {
 
     /// An app with `count` fake listeners on ports 3000, 3001, and so on, with the first row selected.
     fn app_with(count: u16) -> App {
-        let mut app = App {
-            listeners: (0..count)
-                .map(|offset| listener("127.0.0.1", 3000 + offset))
-                .collect(),
-            table: TableState::default(),
-            should_quit: false,
-            scan_error: None,
-            refresh_requested: false,
-            mode: Mode::Browse,
-            stop_requested: None,
-            status: None,
-            stopping: None,
-            filter: String::new(),
-        };
-        app.select_home();
-        app
+        let listeners = (0..count)
+            .map(|offset| listener("127.0.0.1", 3000 + offset))
+            .collect();
+        App::new(listeners, 1000)
     }
 
     /// Sends one key press to the app, the way the main loop does.
@@ -709,24 +782,20 @@ mod tests {
 
     #[test]
     fn selection_tells_apart_two_addresses_on_one_port() {
-        let mut app = App {
-            listeners: vec![listener("127.0.0.1", 5432), listener("::1", 5432)],
-            table: TableState::default(),
-            should_quit: false,
-            scan_error: None,
-            refresh_requested: false,
-            mode: Mode::Browse,
-            stop_requested: None,
-            status: None,
-            stopping: None,
-            filter: String::new(),
-        };
-        app.table.select(Some(0));
+        let mut app = App::new(
+            vec![listener("127.0.0.1", 5432), listener("::1", 5432)],
+            1000,
+        );
+        app.table.select(Some(1));
 
-        // The order flips: 127.0.0.1:5432 is now row 1. Matching on the port alone would pick row 0.
-        app.set_listeners(vec![listener("::1", 5432), listener("127.0.0.1", 5432)]);
+        // Matching on the address alone would pick row 0, and on the port alone row 1.
+        app.set_listeners(vec![
+            listener("::1", 80),
+            listener("127.0.0.1", 5432),
+            listener("::1", 5432),
+        ]);
 
-        assert_eq!(app.table.selected(), Some(1));
+        assert_eq!(app.table.selected(), Some(2));
     }
 
     #[test]
@@ -885,11 +954,7 @@ mod tests {
         app.filter = "5432".to_string();
         app.table.select(Some(1));
 
-        app.set_listeners(vec![
-            listener("127.0.0.1", 3000),
-            listener("::1", 5432),
-            listener("127.0.0.1", 5432),
-        ]);
+        app.set_listeners(vec![listener("127.0.0.1", 3000), listener("::1", 5432)]);
 
         let selected = app.selected_listener().map(|listener| listener.address);
         assert_eq!(selected, Some("::1".parse().unwrap()));
@@ -992,5 +1057,101 @@ mod tests {
         assert!(!app.should_quit);
         // 3002 is the third row again.
         assert_eq!(app.table.selected(), Some(2));
+    }
+
+    /// The ports on screen, from top to bottom.
+    fn ports(app: &App) -> Vec<u16> {
+        app.visible().iter().map(|row| row.port).collect()
+    }
+
+    /// Three owned listeners whose order differs for every sort key, plus 3003 with no owner.
+    fn app_to_sort() -> App {
+        let mut app = app_with_owners(3);
+        for (index, name, project, start_time) in [
+            (0, "python3", "blog", 100),
+            (1, "Node", "shop", 300),
+            (2, "caddy", "Api", 200),
+        ] {
+            app.listeners[index].owners[0].name = name.to_string();
+            app.listeners[index].owners[0].start_time = start_time;
+            app.listeners[index].project = Some(project.to_string());
+        }
+        app.listeners.push(listener("127.0.0.1", 3003));
+        app
+    }
+
+    #[test]
+    fn s_cycles_the_sort_and_puts_unknown_values_last() {
+        let mut app = app_to_sort();
+        assert_eq!(ports(&app), [3000, 3001, 3002, 3003]);
+
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(ports(&app), [3002, 3001, 3000, 3003], "process");
+
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(ports(&app), [3002, 3000, 3001, 3003], "project");
+
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(ports(&app), [3001, 3002, 3000, 3003], "newest");
+
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(ports(&app), [3000, 3001, 3002, 3003], "port again");
+    }
+
+    #[test]
+    fn sorting_keeps_the_selected_listener() {
+        let mut app = app_to_sort();
+
+        press(&mut app, KeyCode::Char('s'));
+
+        let selected = app.selected_listener().map(|row| row.port);
+        assert_eq!(selected, Some(3000));
+        assert_eq!(app.table.selected(), Some(2));
+    }
+
+    #[test]
+    fn equal_rows_keep_the_same_order_in_every_scan() {
+        // Every owner has the same name, project and start time.
+        let mut app = app_with_owners(4);
+        for _ in 0..4 {
+            app.listeners.reverse();
+            assert_eq!(ports(&app), [3000, 3001, 3002, 3003]);
+            press(&mut app, KeyCode::Char('s'));
+            assert_eq!(ports(&app), [3000, 3001, 3002, 3003]);
+        }
+    }
+
+    #[test]
+    fn m_shows_and_hides_other_users() {
+        let mut app = app_with(3);
+        app.listeners[1].uid = 0;
+        assert_eq!(ports(&app), [3000, 3002]);
+
+        press(&mut app, KeyCode::Char('m'));
+        assert_eq!(ports(&app), [3000, 3001, 3002]);
+
+        press(&mut app, KeyCode::Char('m'));
+        assert_eq!(ports(&app), [3000, 3002]);
+    }
+
+    #[test]
+    fn title_says_what_is_shown_and_why() {
+        let mut app = app_with(3);
+        type_text(&mut app, "/3001");
+
+        let screen = render(&mut app, 80, 10);
+
+        assert!(screen.contains("1 of 3 shown, sort: port, mine only, filter: 3001"));
+    }
+
+    #[test]
+    fn empty_messages_say_what_hides_the_rows() {
+        let mut app = app_with(3);
+        type_text(&mut app, "/zzz");
+        assert!(render(&mut app, 80, 10).contains("no match, 3 rows hidden (m shows all users)"));
+
+        press(&mut app, KeyCode::Esc);
+        app.my_uid = 1001;
+        assert!(render(&mut app, 80, 10).contains("none of the 3 rows are yours"));
     }
 }

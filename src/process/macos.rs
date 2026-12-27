@@ -22,6 +22,7 @@ pub fn group_into_listeners(entries: &[LsofEntry]) -> Vec<Socket> {
                 Socket {
                     address: entry.address,
                     port: entry.port,
+                    uid: entry.uid,
                     pids: vec![entry.pid],
                 },
             )),
@@ -61,6 +62,7 @@ mod tests {
             [Socket {
                 address: local,
                 port: 8767,
+                uid: 501,
                 pids: vec![100, 200],
             }]
         );
@@ -78,6 +80,7 @@ mod tests {
             [Socket {
                 address: local,
                 port: 8767,
+                uid: 501,
                 pids: vec![100],
             }]
         );

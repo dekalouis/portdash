@@ -25,6 +25,8 @@ pub struct Socket {
     pub address: IpAddr,
     /// Local port.
     pub port: u16,
+    /// User ID that owns the socket. Known even when the owning process cannot be read.
+    pub uid: u32,
     /// PIDs holding the socket, each listed once. Empty when the owner cannot be read.
     pub pids: Vec<u32>,
 }
