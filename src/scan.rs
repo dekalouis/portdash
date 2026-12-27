@@ -5,10 +5,13 @@ use std::{io, net::IpAddr, path::PathBuf};
 
 use crate::{
     parse::{filter_listeners, text_to_entries},
-    process::{attach_owners, read_details},
+    process::{attach_owners, read_details, system_uptime},
     project::find_project,
     sockets::read_socket_tables,
 };
+
+/// The unit of `start_time`. Linux reports it in 1/100 s on every common processor.
+const TICKS_PER_SECOND: u64 = 100;
 
 /// One process holding a listening socket.
 #[derive(Clone, Serialize)]
@@ -26,6 +29,12 @@ pub struct Owner {
     /// is never signalled. Left out of the JSON because it means nothing outside this machine.
     #[serde(skip)]
     pub start_time: u64,
+    /// Memory in use, in KiB. Only the dashboard shows it, so it is left out of the JSON.
+    #[serde(skip)]
+    pub memory: Option<u64>,
+    /// Seconds since the process started, as of this scan. Only the dashboard shows it.
+    #[serde(skip)]
+    pub uptime: Option<u64>,
 }
 
 /// One listening socket with everything portdash knows about it.
@@ -56,6 +65,7 @@ pub fn scan() -> io::Result<Vec<Listener>> {
     let mut sockets = attach_owners(&filter_listeners(entries))?;
     sockets.sort_by_key(|socket| socket.port);
 
+    let now = system_uptime();
     let home = std::env::var("HOME").ok().map(PathBuf::from);
     let mut listeners: Vec<Listener> = Vec::new();
 
@@ -89,6 +99,9 @@ pub fn scan() -> io::Result<Vec<Listener>> {
                 cwd: details.cwd,
                 parent_pid: details.stat.parent_pid,
                 start_time: details.stat.start_time,
+                memory: details.memory,
+                uptime: now
+                    .map(|now| now.saturating_sub(details.stat.start_time / TICKS_PER_SECOND)),
             });
         }
         listeners.push(Listener {

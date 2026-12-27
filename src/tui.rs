@@ -666,6 +666,8 @@ mod tests {
                 cwd: None,
                 parent_pid: 1,
                 start_time: 100,
+                memory: Some(48212),
+                uptime: Some(8040),
             });
         }
         app

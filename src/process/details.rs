@@ -57,6 +57,14 @@ pub struct ProcessDetails {
     pub pid: u32,
     pub cmdline: Vec<String>,
     pub cwd: Option<PathBuf>,
+    /// Memory use in KiB, None for kernel threads
+    pub memory: Option<u64>,
+}
+
+/// Seconds since the computer started, from `/proc/uptime`.
+pub fn system_uptime() -> Option<u64> {
+    let text = fs::read_to_string("/proc/uptime").ok()?;
+    text.split('.').next()?.parse().ok()
 }
 
 /// Reads the details of one process from `/proc/<pid>`.
@@ -70,12 +78,16 @@ pub fn read_details(pid: u32) -> Option<ProcessDetails> {
     let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     let cmdline = parse_cmdline(&bytes);
     let cwd = fs::read_link(format!("/proc/{pid}/cwd")).ok();
+    let memory = fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|text| parse_memory(&text));
 
     Some(ProcessDetails {
         stat: parsed,
         pid,
         cmdline,
         cwd,
+        memory,
     })
 }
 
