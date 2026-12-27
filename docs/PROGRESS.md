@@ -39,6 +39,29 @@ I'm building portdash stage by stage as a way to learn Rust and systems programm
 | macOS | Stage 6 |
 | Linux | Stage 19 (Stage 18, restart, comes later) |
 
+## Near future plans
+
+Stage 18 (restart), the macOS side and the rest of Stage 20 are still open. These are the optional ideas from Stage 21.
+
+Small:
+
+- [ ] Exposure warning: mark servers on `0.0.0.0` or `::`, which other devices on the network may be able to reach
+- [ ] Open in browser: a key that opens `http://localhost:<port>` for the selected server
+- [ ] `portdash free`: print a port nobody is using
+- [ ] `portdash why <port>`: explain in one sentence what holds a port and how to free it
+
+Medium:
+
+- [ ] Docker names: show the container's name instead of `docker-proxy`
+- [ ] `pidfd`: close the tiny gap where a PID could be reused just before the signal
+
+Big:
+
+- [ ] `portdash run -- <command>`: start the server from portdash, so it can always be restarted and its logs can be shown
+- [ ] Local domains: names like `https://shop-frontend.localhost` instead of port numbers
+
+Only if someone asks: a config file, themes, mouse support and UDP sockets.
+
 ## Run
 
 ```sh
