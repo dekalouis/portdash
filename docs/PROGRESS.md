@@ -23,6 +23,14 @@ I'm building portdash stage by stage as a way to learn Rust and systems programm
 - [x] Stage 16: filter and sort (`/` filters by port, process or project while you type, `s` changes the order, and `m` shows or hides other users' ports. The title counts the visible rows, and moving, refreshing and stopping all use only those rows. macOS not done yet)
 - [x] Stage 17: the details panel (shows the selected server's process, user, parent, project, folder, uptime, memory and full command under the table. `i` turns it off, and a short window hides it. All of it comes from the scan, so drawing never reads `/proc`. macOS not done yet)
 - [x] Stage 19: robustness (odd names can't break the table: control characters show as `�` and wide characters such as Japanese line up. Integration tests run the real program against real servers. Checked with deleted folders, 900 open ports, `sudo`, `NO_COLOR` and Docker, with the limits listed in the README. macOS not done yet)
+- [ ] Stage 20: ship it (in progress)
+  - [x] MIT license, package info and a smaller release build
+  - [x] CI runs the format check, clippy and tests on every push
+  - [x] README for new users, with a demo GIF recorded from `docs/demo.tape`
+  - [ ] Finish the macOS side first. The steps below wait for it
+  - [ ] Release workflow: pushing a version tag builds a program that runs without installing Rust (a static `musl` build on Linux)
+  - [ ] Test the install on a clean machine
+  - [ ] `cargo publish` version 0.1.0 (permanent, the dry run already passes on Linux)
 
 ### Progress per device
 
