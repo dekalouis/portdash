@@ -1,90 +1,66 @@
 # portdash
 
-A terminal dashboard, written in Rust, that shows which dev servers are listening on which ports, and which project each one belongs to.
+[![CI](https://github.com/dekalouis/portdash/actions/workflows/ci.yml/badge.svg)](https://github.com/dekalouis/portdash/actions/workflows/ci.yml)
 
-Work in progress. I'm building it stage by stage as a way to learn Rust and systems programming.
+A terminal dashboard that shows which project is listening on which port, and stops it safely.
 
-## Status
+![Finding a server by project name in portdash and stopping it](docs/demo.gif)
 
-- [x] Stage 1: project setup
-- [x] Stage 2: read the TCP sockets (macOS through `lsof`, Linux through `/proc/net/tcp`)
-- [x] Stage 3: parse one socket into a struct (Linux from `/proc/net/tcp`, macOS from `lsof`)
-- [x] Stage 4: decode IPv4 addresses and list only LISTEN sockets, sorted by port (Linux matches `ss -4ltn`, macOS matches `lsof -nP -iTCP -sTCP:LISTEN -a -i4`)
-- [x] Stage 5: add IPv6 (Linux merges `/proc/net/tcp6` and matches `ss -ltn`, macOS gets it from the same `lsof` call and matches `lsof -nP -iTCP -sTCP:LISTEN`)
-- [x] Stage 6: map sockets to PIDs (Linux scans `/proc/<pid>/fd` and matches `ss -ltnp`, macOS groups the `lsof` records by socket). A forked server shows both PIDs on both
-- [x] Stage 7: read process details (Linux reads `/proc/<pid>/stat`, `cmdline` and `cwd` and shows name, command and working directory under each listener. macOS not done yet)
-- [x] Stage 8: detect the project (Linux walks up from the working directory to the nearest folder with a marker such as `.git`, `package.json` or `Cargo.toml`, stops before `$HOME`, and shows the folder name as the last column. macOS not done yet)
-- [x] Stage 8a: readable errors (`ParseError` implements `Display` and `Error`, with a separate variant for bad addresses, and warnings print with `{}` instead of `{:?}`)
-- [x] Stage 9: the list command (`portdash list` prints an aligned table with one row per socket, `--json` prints the full data, a footer counts ports with unknown owners, and a closed pipe exits quietly. macOS not done yet)
-- [x] Stage 10: the kill command (`portdash kill <port>` asks first, sends SIGTERM to the main process, waits up to 5 seconds, then sends SIGKILL to any owner still alive. It refuses PID 0, 1 and its own, and re-checks the start time so a reused PID is never hit. macOS not done yet)
-- [x] Stage 11: the first screen (`portdash` with no arguments opens a full-screen view that quits on `q`, `Esc` or `Ctrl+C` and always restores the terminal, even after a panic. Without a terminal, like `portdash | cat`, it prints a message and exits with 1)
-- [x] Stage 12: the real table (the dashboard scans once at startup and shows the same columns as `portdash list` in a bordered table with a key footer, or a centered message when nothing is listening. Tests draw it on a fake terminal)
-- [x] Stage 13: move through the list (arrows or `j`/`k` move a highlighted row and wrap around at both ends, `g`/`Home` and `G`/`End` jump to the first and last row, and the table scrolls to keep the selection visible. Key handling is tested without a terminal. Page keys are left out for now)
-- [x] Stage 14: live refresh (a scan thread and an input thread send messages to the main loop over a channel, so the table updates every 2 seconds and a slow scan never blocks the keys. The selection follows the same address and port when rows move, `r` refreshes right away, and a failed scan keeps the last list and shows the error in the footer)
-- [x] Stage 15: stop from the dashboard (`x` opens a popup for the selected server, `y` stops it on a background thread with the same code as `portdash kill`, and the footer shows the progress and the result. The target is fixed when the popup opens, so a refresh can't change what gets stopped. macOS not done yet)
-- [x] Stage 16: filter and sort (`/` filters by port, process or project while you type, `s` changes the order, and `m` shows or hides other users' ports. The title counts the visible rows, and moving, refreshing and stopping all use only those rows. macOS not done yet)
-- [x] Stage 17: the details panel (shows the selected server's process, user, parent, project, folder, uptime, memory and full command under the table. `i` turns it off, and a short window hides it. All of it comes from the scan, so drawing never reads `/proc`. macOS not done yet)
-- [x] Stage 19: robustness (odd names can't break the table: control characters show as `�` and wide characters such as Japanese line up. Integration tests run the real program against real servers. Checked with deleted folders, 900 open ports, `sudo`, `NO_COLOR` and Docker, with the limits listed below. macOS not done yet)
+## Why
 
-### Progress per device
+I kept starting a server and finding out that its port was already in use. Then I had to find out what was on it: a system service, so I had to pick another port, or something I could stop.
 
-| Device | Last finished stage |
+`ss -ltnp` shows the port and the PID, but not which project it belongs to. portdash shows the project next to the port, and stops the server with one key and a confirmation.
+
+## Install
+
+Linux only for now. You need [Rust](https://rustup.rs).
+
+```sh
+cargo install --git https://github.com/dekalouis/portdash
+```
+
+## Usage
+
+| Command | What it does |
 |---|---|
-| macOS | Stage 6 |
-| Linux | Stage 19 (Stage 18, restart, comes later) |
+| `portdash` | Opens the dashboard, refreshed every 2 seconds |
+| `portdash list` | Prints the table once |
+| `portdash list --json` | Prints everything as JSON, for scripts |
+| `portdash kill 3000` | Shows what is on port 3000, asks, then stops it |
 
-## Run
+Add `--yes` to `kill` to skip the question.
 
-```sh
-cargo run
-cargo run -- list
-cargo run -- list --json
-cargo run -- kill 8765
-cargo run -- kill 8765 --yes --force
-cargo run -- --help
-```
+Keys in the dashboard:
 
-On macOS this runs `/usr/sbin/lsof`, so no extra install is needed. It prints each listening socket as `address:port: [pids]`, sorted by port, with IPv6 in brackets, like `[::1]:6379: [1593]`. Without `sudo`, only your own user's ports are visible, so other users' ports are missing from the list instead of showing an unknown owner. On my machine that hides Postgres on 5432 and `launchd` on 8021. (I don't feel it's worth the trouble writing unsafe code for a dev server dashboard :P)
+| Key | What it does |
+|---|---|
+| `↑` `↓` or `j` `k` | Move |
+| `g` `G` or `Home` `End` | First or last row |
+| `/` | Filter by port, process or project |
+| `s` | Change the sort order |
+| `m` | Show only your own servers, or everyone's |
+| `i` | Show or hide the details panel |
+| `x` | Stop the selected server, after a confirmation |
+| `r` | Refresh now |
+| `q` or `Esc` | Quit |
 
-On Linux it reads `/proc/net/tcp` and `/proc/net/tcp6` (a missing `tcp6` file is fine), finds each socket's owners by scanning `/proc/<pid>/fd`, and prints one row per listening socket, sorted by port:
+The dashboard starts with only your own servers. The details panel shows full commands, which can contain passwords, so check it before you share a screenshot.
 
-```
-PORT   ADDRESS     PID         PROCESS  PROJECT
-5432   ::1         -           -        -
-8765   127.0.0.1   1948479     python3  demo-app
-8767   127.0.0.1   2460215 +3  python3  portdash
-```
+## How it works
 
-When several processes share a socket (a forked server), the row shows the first PID and `+N` for the others. The project is found by walking up from the owner's working directory to the nearest folder with a marker such as `.git`, `package.json` or `Cargo.toml`. The walk stops before your home folder, so home itself is never a project. Known limit: home is read from `$HOME`, which is the home of the user running portdash and not of each process owner. Under `sudo` that is `/root`, so `/home/<user>` is not protected and a marker directly in it would label processes running there.
-
-`--json` prints every socket with its address, port, project and owners. Each owner has its PID, name, full command and working directory, with `null` for anything unknown. The full command is left out of the table because it can run to thousands of characters.
-
-Without `sudo` you can only read your own processes, so other users' sockets show `-` and a footer on stderr says how many, like `11 ports have unknown owners (try sudo)`. Results go to stdout and messages to stderr, so `portdash list --json | jq` stays clean, and `portdash list | head -1` exits quietly instead of panicking on the closed pipe.
-
-`kill <port>` lists every process holding the port and asks `stop it? [y/N]` (skip it with `--yes`). It sends SIGTERM to the main process, meaning an owner whose parent is not also an owner, so a server with workers can shut them down itself. If anything is still running after 5 seconds, every remaining owner gets SIGKILL. `--force` sends SIGKILL right away. Before each signal it refuses PID 0, 1 and its own PID, and re-reads the process start time, so a PID that was reused by another process is skipped. A zombie (exited, waiting for its parent) counts as stopped. It exits with 1 if nothing is listening, the owner belongs to another user, or something could not be stopped. Known limit: a PID can still be reused in the tiny gap between the check and the signal, which a pidfd would close.
-
-Running `portdash` with no command opens the dashboard: the same columns as `portdash list` in a bordered table, refreshed every 2 seconds, or right away with `r`. The arrow keys or `j`/`k` move the highlighted row and wrap around at the ends, `g`/`Home` and `G`/`End` jump to the first and last row, and the table scrolls to keep the selection in view. The highlight stays on the same server when rows move, and on the same row number if that server stops. If a scan fails, the last list stays on screen and the footer shows the error. A release build uses about 0.7% of one CPU core when idle on my machine. `q`, `Esc` or `Ctrl+C` quits. It needs a terminal, so piping it, like `portdash | cat`, prints a message pointing to `portdash list` and exits with 1.
-
-`/` starts a filter: the rows narrow as you type, matching the port, process or project in any letter case. `Enter` keeps the filter, and `Esc` clears it. `s` cycles the order through port, process, project and newest (the most recently started process first). At startup only your own ports are shown, which hides most system services, and `m` shows every user's. Under `sudo`, "yours" still means the user who ran `sudo`. The title says what you are looking at, like `portdash: 3 of 12 shown, sort: port, mine only`.
-
-A panel under the table shows more about the selected server: every PID, the user, the parent process, the project folder, the working directory, uptime, memory and the full command. The parent often explains why a server comes back after you stop it, for example `nodemon`. If the owner is hidden, the panel still shows the port and user and suggests `sudo`. `i` hides the panel, and it hides by itself in a window shorter than 16 lines. Command lines can contain passwords, so check the panel before sharing a screenshot.
-
-`x` stops the selected server (`k` already means up). A popup shows its port, address, process and project, and waits for `y` to stop it or `n`/`Esc` to cancel. Stopping works like `portdash kill` without `--force`: SIGTERM first, then SIGKILL if it is still running after 5 seconds. The dashboard stays usable in the meantime, but only one stop runs at a time, so pressing `x` again shows `already stopping port 8765, please wait`. The footer shows `stopping port 8765...` and then the result for about 4 seconds, and the row goes away as soon as the stop finishes. If the owner is unknown, there is no popup, and the footer suggests `sudo` instead.
-
-Run the tests with:
-
-```sh
-cargo test
-```
-
-The unit tests sit next to the code they check. `tests/cli.rs` runs the real program (Linux only).
+- **Finding the project:** portdash looks at the folder the server runs in, and walks up to the nearest one with a file such as `.git`, `package.json` or `Cargo.toml`. That folder's name is the project.
+- **Stopping safely:** it asks the server to shut down first (SIGTERM), and only forces it (SIGKILL) if it is still running after 5 seconds. Before each signal it checks that the PID still belongs to the same process.
 
 ## Known limits
 
+- **Linux only:** on macOS it can only print ports and PIDs so far.
 - **Docker:** a published container port shows `docker-proxy` as its owner (with `sudo`) or no owner (without), never the program inside the container. Stop it with `docker stop`, not `portdash kill`.
-- **Permissions:** without `sudo`, servers of other users, such as `postgres`, show `-` for the PID, process and project, and can't be stopped. Run it with `sudo` to see and stop them.
+- **Permissions:** without `sudo`, servers of other users, such as `postgres`, show `-` for the PID, process and project, and can't be stopped. Run `sudo "$(which portdash)"` to see and stop them. Plain `sudo portdash` may not find it, because `sudo` often doesn't look in `~/.cargo/bin`.
 - **TCP only:** programs that use UDP, such as many DNS and video call services, are not listed.
 
-## Debug output
+More detail, and the stages I built it in, are in [docs/PROGRESS.md](docs/PROGRESS.md).
 
-Errors read as sentences that name the input, like `skipping <line>: uid is not a valid number: "abc"`. On macOS the PID list after each address (`[1234, 1235]`) is still Rust's `Debug` format and is temporary until its side of Stage 9 replaces it with a table.
+## License
+
+[MIT](LICENSE). Not related to the npm package of the same name.
