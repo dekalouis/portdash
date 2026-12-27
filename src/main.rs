@@ -11,6 +11,8 @@ use clap::{Parser, Subcommand};
 use std::io::{self, Write};
 #[cfg(target_os = "macos")]
 use std::net::SocketAddr;
+#[cfg(target_os = "linux")]
+use unicode_width::UnicodeWidthStr;
 
 mod kill;
 mod parse;
@@ -134,10 +136,7 @@ fn print_list(json: bool) -> io::Result<()> {
     let mut widths = header.clone().map(|text| text.len());
     for row in &rows {
         for (column, text) in row.iter().enumerate() {
-            // chars().count() matches how format! pads, so accented names like "café" line up.
-            // TODO: wide characters (CJK, emoji) take two screen columns each and still misalign.
-            // Fix with the unicode-width crate: text.width() here, and pad by hand with " ".repeat(width - text.width()).
-            widths[column] = widths[column].max(text.chars().count());
+            widths[column] = widths[column].max(text.width());
         }
     }
 
@@ -145,7 +144,10 @@ fn print_list(json: bool) -> io::Result<()> {
         let line: Vec<String> = row
             .iter()
             .zip(widths)
-            .map(|(text, width)| format!("{text:<width$}"))
+            .map(|(text, width)| {
+                let padding = width - text.width();
+                format!("{text}{}", " ".repeat(padding))
+            })
             .collect();
         writeln!(out, "{}", line.join("  ").trim_end())?;
     }
