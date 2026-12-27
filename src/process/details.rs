@@ -54,7 +54,6 @@ fn parse_memory(text: &str) -> Option<u64> {
 /// Everything portdash knows about one process, gathered from `/proc/<pid>`.
 pub struct ProcessDetails {
     pub stat: Stat,
-    pub pid: u32,
     pub cmdline: Vec<String>,
     pub cwd: Option<PathBuf>,
     /// Memory use in KiB, None for kernel threads
@@ -90,7 +89,6 @@ pub fn read_details(pid: u32) -> Option<ProcessDetails> {
 
     Some(ProcessDetails {
         stat: parsed,
-        pid,
         cmdline,
         cwd,
         memory,
@@ -178,7 +176,6 @@ mod tests {
     #[test]
     fn reads_our_own_process() {
         let details = read_details(std::process::id()).unwrap();
-        assert_eq!(details.pid, std::process::id());
         assert_eq!(details.cwd, Some(std::env::current_dir().unwrap()));
         assert!(!details.cmdline.is_empty());
     }

@@ -13,7 +13,7 @@ use nix::{
 
 use crate::{
     process::read_details,
-    scan::{Owner, scan},
+    scan::{Owner, printable, scan},
 };
 
 /// Stops `owners` and waits until they are gone. Prints nothing, so the dashboard can use it.
@@ -76,7 +76,12 @@ pub fn kill_port(port: u16, force: bool, yes: bool) -> io::Result<()> {
 
     println!("port {port} is held by:");
     for owner in &owners {
-        println!("  {} {} {}", owner.pid, owner.name, owner.command);
+        println!(
+            "  {} {} {}",
+            owner.pid,
+            printable(&owner.name),
+            printable(&owner.command)
+        );
     }
     if !yes && !confirm("stop it?")? {
         println!("cancelled");

@@ -634,7 +634,7 @@ fn details_text(listener: &Listener) -> String {
         format!("command  {}", owner.command),
     ];
     // Names, folders and arguments can contain line breaks, which would break the layout.
-    lines.map(|line| line.replace(['\n', '\r'], " ")).join("\n")
+    lines.map(|line| scan::printable(&line)).join("\n")
 }
 
 /// Lists the PIDs of all owners, like `10, 11, 12`, cut after 8 so many workers stay on one line.

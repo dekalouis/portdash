@@ -156,9 +156,9 @@ impl Listener {
         };
         let process = match self.owners.first() {
             None => "-".to_string(),
-            Some(first) => first.name.clone(),
+            Some(first) => printable(&first.name),
         };
-        let project = self.project.as_deref().unwrap_or("-").to_string();
+        let project = printable(self.project.as_deref().unwrap_or("-"));
 
         [
             self.port.to_string(),
@@ -167,5 +167,25 @@ impl Listener {
             process,
             project,
         ]
+    }
+}
+
+/// Replaces control characters such as line breaks and color codes, so a name stays on one row.
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn printable_replaces_control_characters_only() {
+        assert_eq!(printable("two\nlines"), "two\u{FFFD}lines");
+        assert_eq!(printable("\u{1b}[31mred"), "\u{FFFD}[31mred");
+        assert_eq!(printable("\u{9b}31mred"), "\u{FFFD}31mred");
+        assert_eq!(printable("café サーバー"), "café サーバー");
     }
 }
