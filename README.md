@@ -24,13 +24,14 @@ Work in progress. I'm building it stage by stage as a way to learn Rust and syst
 - [x] Stage 15: stop from the dashboard (`x` opens a popup for the selected server, `y` stops it on a background thread with the same code as `portdash kill`, and the footer shows the progress and the result. The target is fixed when the popup opens, so a refresh can't change what gets stopped. macOS not done yet)
 - [x] Stage 16: filter and sort (`/` filters by port, process or project while you type, `s` changes the order, and `m` shows or hides other users' ports. The title counts the visible rows, and moving, refreshing and stopping all use only those rows. macOS not done yet)
 - [x] Stage 17: the details panel (shows the selected server's process, user, parent, project, folder, uptime, memory and full command under the table. `i` turns it off, and a short window hides it. All of it comes from the scan, so drawing never reads `/proc`. macOS not done yet)
+- [x] Stage 19: robustness (odd names can't break the table: control characters show as `�` and wide characters such as Japanese line up. Integration tests run the real program against real servers. Checked with deleted folders, 900 open ports, `sudo`, `NO_COLOR` and Docker, with the limits listed below. macOS not done yet)
 
 ### Progress per device
 
 | Device | Last finished stage |
 |---|---|
 | macOS | Stage 6 |
-| Linux | Stage 17 |
+| Linux | Stage 19 (Stage 18, restart, comes later) |
 
 ## Run
 
@@ -75,6 +76,14 @@ Run the tests with:
 ```sh
 cargo test
 ```
+
+The unit tests sit next to the code they check. `tests/cli.rs` runs the real program (Linux only).
+
+## Known limits
+
+- **Docker:** a published container port shows `docker-proxy` as its owner (with `sudo`) or no owner (without), never the program inside the container. Stop it with `docker stop`, not `portdash kill`.
+- **Permissions:** without `sudo`, servers of other users, such as `postgres`, show `-` for the PID, process and project, and can't be stopped. Run it with `sudo` to see and stop them.
+- **TCP only:** programs that use UDP, such as many DNS and video call services, are not listed.
 
 ## Debug output
 
