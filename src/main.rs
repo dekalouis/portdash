@@ -94,7 +94,7 @@ fn print_list(_json: bool) -> io::Result<()> {
 
     for listener in &listeners {
         let socket_address = SocketAddr::new(listener.address, listener.port);
-        // TODO: the PID list is development output. Stage 9 replaces it with a table.
+        // TODO: the PID list is development output. Print the same table as on Linux instead.
         println!("{}: {:?}", socket_address, listener.pids);
     }
     println!("count {}, actual {}", socket_lines, entries.len());
