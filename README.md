@@ -56,12 +56,12 @@ The dashboard starts with only your own servers. The details panel shows full co
 
 ## Known limits
 
-- **Linux only:** on macOS it can only print ports and PIDs so far.
+- **Linux only:** macOS support is started but does not build yet, see the [roadmap](docs/ROADMAP.md#macos).
 - **Docker:** a published container port shows `docker-proxy` as its owner (with `sudo`) or no owner (without), never the program inside the container. Stop it with `docker stop`, not `portdash kill`.
 - **Permissions:** without `sudo`, servers of other users, such as `postgres`, show `-` for the PID, process and project, and can't be stopped. Run `sudo "$(which portdash)"` to see and stop them. Plain `sudo portdash` may not find it, because `sudo` often doesn't look in `~/.cargo/bin`.
 - **TCP only:** programs that use UDP, such as many DNS and video call services, are not listed.
 
-More detail, and the stages I built it in, are in [docs/PROGRESS.md](docs/PROGRESS.md).
+[docs/DETAILS.md](docs/DETAILS.md) explains how each part behaves, and [docs/ROADMAP.md](docs/ROADMAP.md) lists what is still open.
 
 ## License
 
